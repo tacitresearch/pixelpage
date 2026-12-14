@@ -247,20 +247,31 @@ def wsConfig : WebSocket.Session.Config :=
 abbrev Router :=
   Http.Router PixelPageDb PixelError Cmd
 
-/-- Read & WebSocket sub-router (`GET /`, `/api/canvas`, `/api/cooldown`, `/ws/pixels`, `/assets/*`). -/
+/-- Read & WebSocket sub-router (`GET /`, `/favicon.ico`, `/api/canvas`, `/api/cooldown`,
+`/ws/pixels`, `/assets/*`). -/
 def readSubRouter (config : Config) (proxy : TrustedProxyConfig) (origin : String) :
     Http.SubRouter PixelPageDb PixelError Cmd where
   name := "pixelpage"
   auth := { origin := some origin }
   endpoints := [
     .read "home" Routes.home .anon fun _ => homeHandler,
+    .read "favicon" (.get (Path.seg "favicon.ico")) .anon fun _ => return Http.Response.empty 204,
     .read "canvas" Routes.canvas .anon fun _ => canvasHandler,
     .read "cooldown" Routes.cooldown .anon fun r => cooldownHandler config proxy r.request,
     .ws "ws-pixels" Routes.wsPixels .anon
       (onConnect := fun r => do
         let startCursor := parseAfterCursor r.request
-        match ← Http.HandlerM.query ((eventsAfter startCursor 256).mapError (fun e => nomatch e)) with
-        | .ok rows =>
+        let checkAndRead : QueryM PixelPageDb Empty (Bool × Int64 × List PixelEvent) := do
+          let (stillPresent, latestId) ← checkWsCursor startCursor
+          if !stillPresent then
+            return (false, latestId, [])
+          else
+            let rows ← eventsAfter startCursor 256
+            return (true, startCursor, rows)
+        match ← Http.HandlerM.query (checkAndRead.mapError (fun e => nomatch e)) with
+        | .ok (false, latestId, _) =>
+          return .accept latestId [.text "{\"resync\":true}"]
+        | .ok (true, _, rows) =>
           let (cursor, msgs) := deltaStep startCursor rows
           return .accept cursor msgs
         | .error _ =>

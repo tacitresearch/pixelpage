@@ -274,4 +274,78 @@ theorem pruneCooldownsBefore_commits (cutoffMs : Int64) (m : Moment) (db : Pixel
   unfold pruneCooldownsBefore
   db_wp
 
+/-- **Chunk coordinate injectivity**: no two distinct pixels `(x₁, y₁) ≠ (x₂, y₂)` can ever map
+to the same `(chunkIdOf, localOffsetOf)` slot. -/
+theorem chunkCoord_injective {x₁ y₁ x₂ y₂ : Coord}
+    (hcid : chunkIdOf x₁ y₁ = chunkIdOf x₂ y₂)
+    (hoff : localOffsetOf x₁ y₁ = localOffsetOf x₂ y₂) :
+    x₁ = x₂ ∧ y₁ = y₂ := by
+  have hx10 : (0 : Int) ≤ x₁.val.toInt := by simpa [Int64.le_iff_toInt_le] using x₁.property.1
+  have hx11 : x₁.val.toInt < 512 := by simpa [Int64.lt_iff_toInt_lt] using x₁.property.2
+  have hy10 : (0 : Int) ≤ y₁.val.toInt := by simpa [Int64.le_iff_toInt_le] using y₁.property.1
+  have hy11 : y₁.val.toInt < 512 := by simpa [Int64.lt_iff_toInt_lt] using y₁.property.2
+  have hx20 : (0 : Int) ≤ x₂.val.toInt := by simpa [Int64.le_iff_toInt_le] using x₂.property.1
+  have hx21 : x₂.val.toInt < 512 := by simpa [Int64.lt_iff_toInt_lt] using x₂.property.2
+  have hy20 : (0 : Int) ≤ y₂.val.toInt := by simpa [Int64.le_iff_toInt_le] using y₂.property.1
+  have hy21 : y₂.val.toInt < 512 := by simpa [Int64.lt_iff_toInt_lt] using y₂.property.2
+  have h1lt : (y₁.val.toInt / 16).toNat * 32 + (x₁.val.toInt / 16).toNat < 2 ^ 63 := by omega
+  have h2lt : (y₂.val.toInt / 16).toNat * 32 + (x₂.val.toInt / 16).toNat < 2 ^ 63 := by omega
+  have hcidInt : (chunkIdOf x₁ y₁).toInt = (chunkIdOf x₂ y₂).toInt := congrArg Int64.toInt hcid
+  unfold chunkIdOf at hcidInt
+  dsimp only at hcidInt
+  rw [Int64.toInt_ofNat_of_lt h1lt, Int64.toInt_ofNat_of_lt h2lt] at hcidInt
+  unfold localOffsetOf at hoff
+  dsimp only at hoff
+  have hxEq : x₁.val.toInt = x₂.val.toInt := by omega
+  have hyEq : y₁.val.toInt = y₂.val.toInt := by omega
+  exact ⟨Subtype.ext (Int64.toInt_inj.mp hxEq), Subtype.ext (Int64.toInt_inj.mp hyEq)⟩
+
+/-- **`materializeCanvas` always produces an exact 262,144-byte (`512×512`) buffer.** -/
+theorem materializeCanvas_size (snap : CanvasSnapshot) :
+    (materializeCanvas snap).size = boardWidth * boardHeight := by
+  simp only [materializeCanvas, ByteArray.size, Array.size_ofFn]
+
+/-- **`materializeCanvas` reads every pixel `(x, y)` from its exact `(chunkIdOf x y, localOffsetOf x y)` slot.** -/
+theorem materializeCanvas_at (snap : CanvasSnapshot) (x y : Coord) :
+    let idx := y.val.toInt.toNat * boardWidth + x.val.toInt.toNat
+    let cid := (chunkIdOf x y).toInt.toNat
+    let off := localOffsetOf x y
+    (materializeCanvas snap).data[idx]? =
+      some (((chunkLookupArray snap.chunks)[cid]?.getD emptyChunkBytes).data[off]?.getD 0) := by
+  have hx0 : (0 : Int) ≤ x.val.toInt := by simpa [Int64.le_iff_toInt_le] using x.property.1
+  have hx1 : x.val.toInt < 512 := by simpa [Int64.lt_iff_toInt_lt] using x.property.2
+  have hy0 : (0 : Int) ≤ y.val.toInt := by simpa [Int64.le_iff_toInt_le] using y.property.1
+  have hy1 : y.val.toInt < 512 := by simpa [Int64.lt_iff_toInt_lt] using y.property.2
+  have hlt : y.val.toInt.toNat * boardWidth + x.val.toInt.toNat < boardWidth * boardHeight := by
+    unfold boardWidth boardHeight; omega
+  have hcidLt : (y.val.toInt / 16).toNat * 32 + (x.val.toInt / 16).toNat < 2 ^ 63 := by omega
+  have hcidEq : (chunkIdOf x y).toInt.toNat =
+      ((y.val.toInt.toNat * boardWidth + x.val.toInt.toNat) / boardWidth / chunkSize) * chunksPerSide +
+      ((y.val.toInt.toNat * boardWidth + x.val.toInt.toNat) % boardWidth / chunkSize) := by
+    unfold chunkIdOf boardWidth chunkSize chunksPerSide
+    dsimp only
+    rw [Int64.toInt_ofNat_of_lt hcidLt]
+    omega
+  have hoffEq : localOffsetOf x y =
+      ((y.val.toInt.toNat * boardWidth + x.val.toInt.toNat) / boardWidth % chunkSize) * chunkSize +
+      ((y.val.toInt.toNat * boardWidth + x.val.toInt.toNat) % boardWidth % chunkSize) := by
+    unfold localOffsetOf boardWidth chunkSize
+    dsimp only
+    omega
+  dsimp only
+  unfold materializeCanvas
+  rw [Array.getElem?_ofFn]
+  simp only [hlt, ↓reduceDIte, hcidEq, hoffEq]
+
+/-- **Clock-skew safety**: if the wall clock steps backwards (`nowMs < lastMs`) while `cooldownMs > 0`,
+`cooldownElapsed` always returns `false` (never bypasses cooldown). -/
+theorem cooldownElapsed_clock_skew {lastMs nowMs : Int64} {cooldownMs : CooldownMs}
+    (hpos : 0 < cooldownMs.val) (hback : nowMs ≤ lastMs) :
+    cooldownElapsed lastMs nowMs cooldownMs = false := by
+  have h1 : (0 : Int) < cooldownMs.val.toInt := by simpa [Int64.lt_iff_toInt_lt] using hpos
+  have h2 : nowMs.toInt ≤ lastMs.toInt := by simpa [Int64.le_iff_toInt_le] using hback
+  unfold cooldownElapsed
+  simp only [decide_eq_false_iff_not]
+  omega
+
 end PixelPage

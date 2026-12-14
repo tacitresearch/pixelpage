@@ -56,6 +56,17 @@ def eventsAfter (cursor : Int64) (limit : Nat := 256) :
   PixelPageDb.pixel_eventsRef.scanKeyset .true_ pixel_events.col.id.asc
     (some (KeysetCursor.of1 pixel_events.col.id cursor .asc)) limit
 
+/-- Check whether `cursor` is still present in `pixel_events` (returns `false` if pruned), along
+with the latest event id so a resyncing WebSocket can advance its cursor cleanly. -/
+def checkWsCursor (cursor : Int64) : QueryM PixelPageDb Empty (Bool × Int64) := do
+  if cursor ≤ 0 then
+    return (true, 0)
+  else
+    let exists? ← PixelPageDb.pixel_eventsRef.get cursor
+    let latest ← PixelPageDb.pixel_eventsRef.scanWhere .true_ pixel_events.col.id.desc 1
+    let latestId := (latest.head?.map (·.id)).getD 0
+    return (exists?.isSome, latestId)
+
 /-- Result of a committed pixel placement. -/
 structure PlacementResult where
   event : PixelEvent
@@ -132,24 +143,27 @@ def validBoard : Invariant PixelPageDb :=
   { name := "every stored chunk and pixel event has valid coordinates, length, and palette color"
     holds := ValidBoard }
 
+/-- Build a 1,024-entry lookup array of chunk payloads from `chunks`, defaulting missing or
+malformed chunks to `emptyChunkBytes`. -/
+def chunkLookupArray (chunks : List ChunkRow) : Array ByteArray :=
+  chunks.foldl (init := Array.replicate chunkCount emptyChunkBytes) fun acc ch =>
+    let cid := ch.chunk_id.toInt
+    if 0 ≤ cid then
+      let idx := cid.toNat
+      if h1 : idx < acc.size then
+        if ch.pixels.size == chunkBytes then acc.set idx ch.pixels h1 else acc
+      else acc
+    else acc
+
 /-- Flatten a `CanvasSnapshot`'s non-empty chunks into a 262,144-byte (`512×512`) raw canvas
 buffer (row-major, 1 byte per pixel, palette index `0..31`). -/
-def materializeCanvas (snap : CanvasSnapshot) : ByteArray := Id.run do
-  let mut buf := Array.replicate (boardWidth * boardHeight) (0 : UInt8)
-  for ch in snap.chunks do
-    let cid := ch.chunk_id.toInt
-    if 0 ≤ cid && cid < chunkCount && ch.pixels.size == chunkBytes then
-      let cx := (cid % chunksPerSide).toNat
-      let cy := (cid / chunksPerSide).toNat
-      let baseX := cx * chunkSize
-      let baseY := cy * chunkSize
-      for ly in [0:chunkSize] do
-        let rowStart := (baseY + ly) * boardWidth + baseX
-        let srcStart := ly * chunkSize
-        for lx in [0:chunkSize] do
-          let idx := rowStart + lx
-          if h : idx < buf.size then
-            buf := buf.set idx ch.pixels.data[srcStart + lx]! h
-  return ⟨buf⟩
+def materializeCanvas (snap : CanvasSnapshot) : ByteArray :=
+  let table := chunkLookupArray snap.chunks
+  ⟨Array.ofFn (n := boardWidth * boardHeight) fun idx =>
+    let x := idx.val % boardWidth
+    let y := idx.val / boardWidth
+    let cid := (y / chunkSize) * chunksPerSide + (x / chunkSize)
+    let off := (y % chunkSize) * chunkSize + (x % chunkSize)
+    (table[cid]?.getD emptyChunkBytes).data[off]?.getD 0⟩
 
 end PixelPage

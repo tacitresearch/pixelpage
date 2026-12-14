@@ -34,6 +34,18 @@ Axiom gate: every headline theorem depends only on Lean's three standard axioms
 /-- info: 'PixelPage.pruneCooldownsBefore_commits' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms PixelPage.pruneCooldownsBefore_commits
 
+/-- info: 'PixelPage.chunkCoord_injective' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms PixelPage.chunkCoord_injective
+
+/-- info: 'PixelPage.materializeCanvas_size' depends on axioms: [propext] -/
+#guard_msgs in #print axioms PixelPage.materializeCanvas_size
+
+/-- info: 'PixelPage.materializeCanvas_at' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms PixelPage.materializeCanvas_at
+
+/-- info: 'PixelPage.cooldownElapsed_clock_skew' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms PixelPage.cooldownElapsed_clock_skew
+
 /-- info: 'PixelPage.Web.router_routesDisjoint' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms PixelPage.Web.router_routesDisjoint
 
