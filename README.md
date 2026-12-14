@@ -40,6 +40,7 @@ LANES_ORIGIN=http://127.0.0.1:8080 lake exe pixelpage --memory 8080
 3. Set these environment variables on the web service:
    - `LANES_ORIGIN=https://<your-domain>.up.railway.app`
    - `LANES_LIVE_KEY=<64-hex-char secret from openssl rand -hex 32>`
+   - `PGSSLMODE=disable` (Railway's private `postgres.railway.internal` network is WireGuard-encrypted and uses a self-signed cert)
    - `PIXELPAGE_TRUSTED_CIDRS=10.0.0.0/8,100.64.0.0/10,172.16.0.0/12,192.168.0.0/16`
    - `PIXELPAGE_COOLDOWN_MS=5000` (optional; default `5000`)
 4. Railway automatically health-checks `/readyz` and injects `$PORT`.
