@@ -33,13 +33,16 @@ def wsPixels : Http.Route Unit := .get ("ws" /> Path.seg "pixels")
 
 end Routes
 
+private def styleCss : String := include_str "../assets/style.css"
+private def appJs : String := include_str "../assets/app.js"
+
 /-- Embedded stylesheet (`assets/style.css`). -/
 def stylesheet : Http.Static.Asset :=
-  Http.Static.Asset.ofText ["style.css"] (include_str "../assets/style.css")
+  Http.Static.Asset.ofText ["style.css"] styleCss (cacheControl := "no-cache")
 
 /-- Embedded canvas & WebSocket client script (`assets/app.js`). -/
 def appScript : Http.Static.Asset :=
-  Http.Static.Asset.ofText ["app.js"] (include_str "../assets/app.js")
+  Http.Static.Asset.ofText ["app.js"] appJs (cacheControl := "no-cache")
 
 /-- Typed HTML element IDs referenced by `assets/app.js`. -/
 def viewportId : Html.Id := .lit "viewport"
@@ -131,34 +134,38 @@ def Page : Html :=
       <meta charset="utf-8"/>
       <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no"/>
       <title>"PixelPage — 512×512 Collaborative Canvas"</title>
-      <link rel="stylesheet" href={stylesheet.url}/>
+      <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&display=swap"/>
+      <link rel="stylesheet" href={s!"{stylesheet.url}?v={hash styleCss}"}/>
     </head>
     <body>
       <canvas id={viewportId}></canvas>
       <header class="hud-top">
-        <div class="pill">
+        <div class="bar">
           <span class="brand">"PixelPage"</span>
-          <span class="brand-sub">"512×512 · Lean on Lanes"</span>
-          <span id={statusDotId} class="status-dot"></span>
-          <span id={statusTextId} class="brand-sub">"Loading..."</span>
+          <span class="sep"></span>
+          <span class="status">
+            <span id={statusDotId} class="status-dot"></span>
+            <span id={statusTextId} class="brand-sub">"Loading..."</span>
+          </span>
         </div>
-        <div class="pill mono">
-          <span id={coordsId}>"(-, -)"</span>
-          <span class="brand-sub">"·"</span>
-          <span id={zoomId}>"2x"</span>
+        <div class="bar hud-center">
+          <span id={coordsId} class="mono readout">"(-, -)"</span>
+          <span class="sep"></span>
+          <span id={zoomId} class="mono zoom-val">"2x"</span>
+          <span class="sep"></span>
+          <span id={cooldownId} class="mono cooldown ready">"Ready"</span>
         </div>
-        <div id={cooldownId} class="pill mono cooldown-pill ready">"Ready"</div>
         <div class="controls">
           <button id={btnZoomOutId} class="icon-btn" type="button" title="Zoom out (-)">"−"</button>
           <button id={btnZoomInId} class="icon-btn" type="button" title="Zoom in (+)">"+"</button>
-          <button id={btnResetId} class="icon-btn" type="button" title="Reset view (0)">"⌂"</button>
+          <button id={btnResetId} class="icon-btn text-btn" type="button" title="Reset view (0)">"Fit"</button>
         </div>
       </header>
       <div id={toastId} class="toast" role="status" aria-live="polite"></div>
       <footer class="dock">
         <div id={paletteId} class="palette" role="group" aria-label="Color palette"></div>
       </footer>
-      <script src={appScript.url} defer></script>
+      <script src={s!"{appScript.url}?v={hash appJs}"} defer></script>
     </body>
   </html>
 

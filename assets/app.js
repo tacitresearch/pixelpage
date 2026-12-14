@@ -131,24 +131,29 @@
 
     const w = window.innerWidth;
     const h = window.innerHeight;
-    ctx.fillStyle = "#0c0e14";
+    ctx.fillStyle = "#141414";
     ctx.fillRect(0, 0, w, h);
 
-    // Subtle frame behind board
+    // Subtle elevation + hairline frame behind board
     const bx = Math.round(camX);
     const by = Math.round(camY);
     const bw = Math.round(BOARD_W * scale);
     const bh = Math.round(BOARD_H * scale);
 
-    ctx.fillStyle = "rgba(255,255,255,0.08)";
+    ctx.save();
+    ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
+    ctx.shadowBlur = 24;
+    ctx.shadowOffsetY = 8;
+    ctx.fillStyle = "#2a2a2a";
     ctx.fillRect(bx - 1, by - 1, bw + 2, bh + 2);
+    ctx.restore();
 
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(offscreen, bx, by, bw, bh);
 
     // Pixel grid when zoomed in deeply
     if (scale >= 12) {
-      ctx.strokeStyle = "rgba(0,0,0,0.16)";
+      ctx.strokeStyle = "rgba(0,0,0,0.14)";
       ctx.lineWidth = 1;
       const startX = Math.max(0, Math.floor(-camX / scale));
       const endX = Math.min(BOARD_W, Math.ceil((w - camX) / scale));
@@ -172,11 +177,11 @@
     if (hoverX >= 0 && hoverX < BOARD_W && hoverY >= 0 && hoverY < BOARD_H) {
       const rx = camX + hoverX * scale;
       const ry = camY + hoverY * scale;
-      ctx.strokeStyle = "#000000";
-      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
+      ctx.lineWidth = 2;
       ctx.strokeRect(rx, ry, scale, scale);
       ctx.strokeStyle = PALETTE[selectedColor];
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1;
       ctx.strokeRect(rx, ry, scale, scale);
     }
 
@@ -207,10 +212,10 @@
     const rem = nextAllowedAt - Date.now();
     if (rem <= 0) {
       cooldownEl.textContent = "Ready";
-      cooldownEl.className = "pill mono cooldown-pill ready";
+      cooldownEl.className = "mono cooldown ready";
     } else {
       cooldownEl.textContent = `Wait ${(rem / 1000).toFixed(1)}s`;
-      cooldownEl.className = "pill mono cooldown-pill waiting";
+      cooldownEl.className = "mono cooldown waiting";
     }
   }
   setInterval(tickCooldown, 100);
@@ -281,6 +286,7 @@
 
   function connectWs() {
     if (ws) {
+      ws.onclose = null;
       try { ws.close(); } catch (_) {}
     }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
