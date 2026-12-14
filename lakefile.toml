@@ -1,0 +1,37 @@
+name = "pixelpage"
+version = "0.1.0"
+defaultTargets = ["PixelPage", "Proofs", "pixelpage", "check"]
+testDriver = "check"
+enableArtifactCache = true
+restoreAllArtifacts = true
+
+[[require]]
+name = "lanes"
+git = "https://github.com/tacitresearch/lanes"
+rev = "v0.1.0"
+
+[[lean_lib]]
+name = "PixelPage"
+globs = ["PixelPage.+"]
+needs = ["@/assets"]
+
+[[lean_lib]]
+name = "Proofs"
+globs = ["Proofs.+"]
+
+[[lean_lib]]
+name = "Tests"
+globs = ["Tests.+"]
+
+[[input_dir]]
+name = "assets"
+path = "assets"
+text = true
+
+[[lean_exe]]
+name = "pixelpage"
+root = "Main"
+
+[[lean_exe]]
+name = "check"
+root = "Tests.Main"

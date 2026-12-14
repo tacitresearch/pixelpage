@@ -1,0 +1,7 @@
+.git
+.lake
+.env
+*.db
+*.db-wal
+*.db-shm
+scripts
