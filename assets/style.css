@@ -26,8 +26,8 @@ body {
   overflow: hidden;
   background: var(--bg);
   color: var(--text);
-  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
+  font-family: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 12.5px;
   font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
   user-select: none;
@@ -121,7 +121,7 @@ body {
 }
 
 .mono {
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .readout {
