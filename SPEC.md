@@ -24,6 +24,7 @@ Commands (the top-level write transactions):
 ## 3. Routes
 - `PixelPage.Web.router` (`PixelPage/Web.lean`)
   - GET `/` (`home`): anonymous
+  - GET `/favicon.ico` (`favicon`): anonymous
   - GET `/api/canvas` (`canvas`): anonymous
   - GET `/api/cooldown` (`cooldown`): anonymous
   - GET `/ws/pixels` (`ws-pixels`): anonymous
@@ -112,6 +113,34 @@ Commands (the top-level write transactions):
   ∀ (cutoffMs : Int64) (m : Lanes.Moment) (db : PixelPage.PixelPageDb),
     Lanes.Db.DbM.wpTotal (PixelPage.pruneCooldownsBefore cutoffMs)
       (fun x db' ↦ db'.chunks = db.chunks ∧ db'.pixel_events = db.pixel_events) m db
+  ```
+- `PixelPage.chunkCoord_injective`: **Chunk coordinate injectivity**: no two distinct pixels `(x₁, y₁) ≠ (x₂, y₂)` can ever map to the same `(chunkIdOf, localOffsetOf)` slot.
+  ```lean
+  ∀ {x₁ y₁ x₂ y₂ : PixelPage.Coord},
+    PixelPage.chunkIdOf x₁ y₁ = PixelPage.chunkIdOf x₂ y₂ →
+      PixelPage.localOffsetOf x₁ y₁ = PixelPage.localOffsetOf x₂ y₂ → x₁ = x₂ ∧ y₁ = y₂
+  ```
+- `PixelPage.materializeCanvas_size`: **`materializeCanvas` always produces an exact 262,144-byte (`512×512`) buffer.**
+  ```lean
+  ∀ (snap : PixelPage.CanvasSnapshot),
+    (PixelPage.materializeCanvas snap).size = PixelPage.boardWidth * PixelPage.boardHeight
+  ```
+- `PixelPage.materializeCanvas_at`: **`materializeCanvas` reads every pixel `(x, y)` from its exact `(chunkIdOf x y, localOffsetOf x y)` slot.**
+  ```lean
+  ∀ (snap : PixelPage.CanvasSnapshot) (x y : PixelPage.Coord),
+    have idx := y.val.toInt.toNat * PixelPage.boardWidth + x.val.toInt.toNat;
+    have cid := (PixelPage.chunkIdOf x y).toInt.toNat;
+    have off := PixelPage.localOffsetOf x y;
+    (PixelPage.materializeCanvas snap).data[idx]? =
+      some
+        (((PixelPage.chunkLookupArray snap.chunks)[cid]?.getD
+                  PixelPage.emptyChunkBytes).data[off]?.getD
+          0)
+  ```
+- `PixelPage.cooldownElapsed_clock_skew`: **Clock-skew safety**: if the wall clock steps backwards (`nowMs < lastMs`) while `cooldownMs > 0`, `cooldownElapsed` always returns `false` (never bypasses cooldown).
+  ```lean
+  ∀ {lastMs nowMs : Int64} {cooldownMs : PixelPage.CooldownMs},
+    0 < cooldownMs.val → nowMs ≤ lastMs → PixelPage.cooldownElapsed lastMs nowMs cooldownMs = false
   ```
 - `PixelPage.Web.router_routesDisjoint`: **No two routes overlap or share a name.**
   ```lean
