@@ -1,0 +1,27 @@
+import PixelPage.Migrations
+import PixelPage.Web
+
+/-!
+# Serving PixelPage
+
+Pure `App.Config` wired from `Setup`: `Main.lean` adds the PostgreSQL/SQLite drivers and runs it,
+while `Tests/` can run the exact same `App.Config` in memory.
+-/
+
+namespace PixelPage.Serve
+
+open Lanes
+
+/-- `pixelpage` as `App.run` serves it under `s` (without database drivers; `Main` adds them). -/
+def app (s : Setup) : App.Config PixelPageDb PixelError Cmd :=
+  let proxy : Http.TrustedProxyConfig := { trustedCidrs := s.trustedCidrs.cidrs }
+  { name := "pixelpage"
+    migrations
+    writes := writes s.config
+    router := fun origin => Web.router s.config proxy origin
+    env := some s.env
+    server := { App.serverConfig with
+      cores := 2
+      gate := { pending_max := 2048 } } }
+
+end PixelPage.Serve
