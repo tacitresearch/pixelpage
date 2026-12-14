@@ -27,7 +27,11 @@ from urllib.parse import urlparse
 async def http_request(host: str, port: int, ssl_ctx, method: str, path: str, headers: dict, body: bytes = b""):
     reader, writer = await asyncio.open_connection(host, port, ssl=ssl_ctx)
     try:
-        hdr_lines = [f"{method} {path} HTTP/1.1", f"Host: {host}:{port}", "Connection: close"]
+        hdr_lines = [
+            f"{method} {path} HTTP/1.1",
+            f"Host: {host}" + (f":{port}" if port not in (80, 443) else ""),
+            "Connection: close",
+        ]
         for k, v in headers.items():
             hdr_lines.append(f"{k}: {v}")
         if body:
@@ -35,8 +39,7 @@ async def http_request(host: str, port: int, ssl_ctx, method: str, path: str, he
         req = ("\r\n".join(hdr_lines) + "\r\n\r\n").encode() + body
         writer.write(req)
         await writer.drain()
-        raw = await reader.read()
-        head, _, payload = raw.partition(b"\r\n\r\n")
+        head = await reader.readuntil(b"\r\n\r\n")
         status_line = head.split(b"\r\n", 1)[0].decode(errors="replace")
         parts = status_line.split(" ", 2)
         status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
@@ -45,6 +48,10 @@ async def http_request(host: str, port: int, ssl_ctx, method: str, path: str, he
             if b":" in line:
                 k, v = line.split(b":", 1)
                 resp_headers[k.decode(errors="replace").strip().lower()] = v.decode(errors="replace").strip()
+        if "content-length" in resp_headers:
+            payload = await reader.readexactly(int(resp_headers["content-length"]))
+        else:
+            payload = await reader.read()
         return status, resp_headers, payload
     finally:
         writer.close()

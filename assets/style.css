@@ -208,7 +208,7 @@ body {
 
 .toast {
   position: fixed;
-  bottom: 96px;
+  bottom: 112px;
   left: 50%;
   transform: translateX(-50%) translateY(10px);
   padding: 8px 14px;
