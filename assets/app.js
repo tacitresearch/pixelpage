@@ -86,13 +86,30 @@
     dirty = true;
   }
 
+  function mod(n, m) {
+    return ((n % m) + m) % m;
+  }
+
+  function getMinScale() {
+    return Math.max(window.innerWidth / BOARD_W, window.innerHeight / BOARD_H);
+  }
+
+  function wrapCamera() {
+    const bw = BOARD_W * scale;
+    const bh = BOARD_H * scale;
+    camX = mod(camX, bw);
+    if (camX > 0) camX -= bw;
+    camY = mod(camY, bh);
+    if (camY > 0) camY -= bh;
+  }
+
   function resetCamera() {
     const w = window.innerWidth;
     const h = window.innerHeight;
-    const fit = Math.min((w - 64) / BOARD_W, (h - 180) / BOARD_H);
-    scale = Math.max(0.75, Math.min(4, fit));
-    camX = (w - BOARD_W * scale) / 2;
-    camY = (h - BOARD_H * scale) / 2 - 16;
+    scale = getMinScale();
+    camX = w / 2 - (BOARD_W / 2) * scale;
+    camY = h / 2 - (BOARD_H / 2) * scale;
+    wrapCamera();
     updateZoomHud();
   }
 
@@ -102,24 +119,38 @@
 
   function resize() {
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.floor(window.innerWidth * dpr);
-    canvas.height = Math.floor(window.innerHeight * dpr);
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const minS = getMinScale();
+    if (scale < minS) {
+      const ratio = minS / scale;
+      camX = w / 2 - (w / 2 - camX) * ratio;
+      camY = h / 2 - (h / 2 - camY) * ratio;
+      scale = minS;
+      updateZoomHud();
+    }
+    wrapCamera();
   }
 
   function screenToBoard(sx, sy) {
     return {
-      x: Math.floor((sx - camX) / scale),
-      y: Math.floor((sy - camY) / scale)
+      x: mod(Math.floor((sx - camX) / scale), BOARD_W),
+      y: mod(Math.floor((sy - camY) / scale), BOARD_H)
     };
   }
 
   function zoomAt(factor, sx, sy) {
-    const nextScale = Math.max(0.5, Math.min(40, scale * factor));
+    const minS = getMinScale();
+    const maxS = Math.max(40, minS * 16);
+    const nextScale = Math.max(minS, Math.min(maxS, scale * factor));
     const ratio = nextScale / scale;
     camX = sx - (sx - camX) * ratio;
     camY = sy - (sy - camY) * ratio;
     scale = nextScale;
+    wrapCamera();
     updateZoomHud();
   }
 
@@ -131,58 +162,58 @@
 
     const w = window.innerWidth;
     const h = window.innerHeight;
-    ctx.fillStyle = "#141414";
-    ctx.fillRect(0, 0, w, h);
-
-    // Subtle elevation + hairline frame behind board
-    const bx = Math.round(camX);
-    const by = Math.round(camY);
-    const bw = Math.round(BOARD_W * scale);
-    const bh = Math.round(BOARD_H * scale);
-
-    ctx.save();
-    ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
-    ctx.shadowBlur = 24;
-    ctx.shadowOffsetY = 8;
-    ctx.fillStyle = "#2a2a2a";
-    ctx.fillRect(bx - 1, by - 1, bw + 2, bh + 2);
-    ctx.restore();
+    const bw = BOARD_W * scale;
+    const bh = BOARD_H * scale;
 
     ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(offscreen, bx, by, bw, bh);
+    for (let ty = camY; ty < h; ty += bh) {
+      const y0 = Math.floor(ty);
+      const y1 = Math.floor(ty + bh);
+      for (let tx = camX; tx < w; tx += bw) {
+        const x0 = Math.floor(tx);
+        const x1 = Math.floor(tx + bw);
+        ctx.drawImage(offscreen, x0, y0, x1 - x0, y1 - y0);
+      }
+    }
 
     // Pixel grid when zoomed in deeply
     if (scale >= 12) {
       ctx.strokeStyle = "rgba(0,0,0,0.14)";
       ctx.lineWidth = 1;
-      const startX = Math.max(0, Math.floor(-camX / scale));
-      const endX = Math.min(BOARD_W, Math.ceil((w - camX) / scale));
-      const startY = Math.max(0, Math.floor(-camY / scale));
-      const endY = Math.min(BOARD_H, Math.ceil((h - camY) / scale));
+      const startX = Math.floor(-camX / scale);
+      const endX = Math.ceil((w - camX) / scale);
+      const startY = Math.floor(-camY / scale);
+      const endY = Math.ceil((h - camY) / scale);
       ctx.beginPath();
       for (let x = startX; x <= endX; x++) {
         const px = Math.round(camX + x * scale) + 0.5;
-        ctx.moveTo(px, Math.max(0, by));
-        ctx.lineTo(px, Math.min(h, by + bh));
+        ctx.moveTo(px, 0);
+        ctx.lineTo(px, h);
       }
       for (let y = startY; y <= endY; y++) {
         const py = Math.round(camY + y * scale) + 0.5;
-        ctx.moveTo(Math.max(0, bx), py);
-        ctx.lineTo(Math.min(w, bx + bw), py);
+        ctx.moveTo(0, py);
+        ctx.lineTo(w, py);
       }
       ctx.stroke();
     }
 
-    // Hover reticle
+    // Hover reticle (drawn across wrap boundary if visible)
     if (hoverX >= 0 && hoverX < BOARD_W && hoverY >= 0 && hoverY < BOARD_H) {
-      const rx = camX + hoverX * scale;
-      const ry = camY + hoverY * scale;
-      ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
-      ctx.lineWidth = 2;
-      ctx.strokeRect(rx, ry, scale, scale);
-      ctx.strokeStyle = PALETTE[selectedColor];
-      ctx.lineWidth = 1;
-      ctx.strokeRect(rx, ry, scale, scale);
+      for (let ty = camY; ty < h; ty += bh) {
+        const ry = ty + hoverY * scale;
+        if (ry + scale < 0 || ry > h) continue;
+        for (let tx = camX; tx < w; tx += bw) {
+          const rx = tx + hoverX * scale;
+          if (rx + scale < 0 || rx > w) continue;
+          ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
+          ctx.lineWidth = 2;
+          ctx.strokeRect(rx, ry, scale, scale);
+          ctx.strokeStyle = PALETTE[selectedColor];
+          ctx.lineWidth = 1;
+          ctx.strokeRect(rx, ry, scale, scale);
+        }
+      }
     }
 
     requestAnimationFrame(render);
@@ -368,6 +399,7 @@
       if (dragMoved) {
         camX = dragCamX + dx;
         camY = dragCamY + dy;
+        wrapCamera();
       }
     }
   });
@@ -378,9 +410,7 @@
     canvas.classList.remove("panning");
     if (!dragMoved) {
       const pos = screenToBoard(e.clientX, e.clientY);
-      if (pos.x >= 0 && pos.x < BOARD_W && pos.y >= 0 && pos.y < BOARD_H) {
-        placePixel(pos.x, pos.y, selectedColor);
-      }
+      placePixel(pos.x, pos.y, selectedColor);
     }
   });
 
@@ -409,8 +439,8 @@
   window.addEventListener("resize", resize);
 
   // Boot
-  resize();
   resetCamera();
+  resize();
   requestAnimationFrame(render);
 
   loadCanvasSnapshot()
