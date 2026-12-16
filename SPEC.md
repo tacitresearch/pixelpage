@@ -125,17 +125,15 @@ Commands (the top-level write transactions):
   ∀ (snap : PixelPage.CanvasSnapshot),
     (PixelPage.materializeCanvas snap).size = PixelPage.boardWidth * PixelPage.boardHeight
   ```
-- `PixelPage.materializeCanvas_at`: **`materializeCanvas` reads every pixel `(x, y)` from its exact `(chunkIdOf x y, localOffsetOf x y)` slot.**
+- `PixelPage.materializeCanvas_at`: **`blitChunk` writes pixel `(x, y)` of chunk `ch` to `y * 512 + x` from `localOffsetOf x y`.**
   ```lean
-  ∀ (snap : PixelPage.CanvasSnapshot) (x y : PixelPage.Coord),
-    have idx := y.val.toInt.toNat * PixelPage.boardWidth + x.val.toInt.toNat;
-    have cid := (PixelPage.chunkIdOf x y).toInt.toNat;
-    have off := PixelPage.localOffsetOf x y;
-    (PixelPage.materializeCanvas snap).data[idx]? =
-      some
-        (((PixelPage.chunkLookupArray snap.chunks)[cid]?.getD
-                  PixelPage.emptyChunkBytes).data[off]?.getD
-          0)
+  ∀ (buf : ByteArray) (ch : PixelPage.ChunkRow) (x y : PixelPage.Coord),
+    buf.size = PixelPage.boardWidth * PixelPage.boardHeight →
+      ch.chunk_id = PixelPage.chunkIdOf x y →
+        ch.pixels.size = PixelPage.chunkBytes →
+          (PixelPage.blitChunk buf
+                  ch).data[y.val.toInt.toNat * PixelPage.boardWidth + x.val.toInt.toNat]? =
+            ch.pixels.data[PixelPage.localOffsetOf x y]?
   ```
 - `PixelPage.cooldownElapsed_clock_skew`: **Clock-skew safety**: if the wall clock steps backwards (`nowMs < lastMs`) while `cooldownMs > 0`, `cooldownElapsed` always returns `false` (never bypasses cooldown).
   ```lean

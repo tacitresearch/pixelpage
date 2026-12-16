@@ -21,7 +21,10 @@ def app (s : Setup) : App.Config PixelPageDb PixelError Cmd :=
     router := fun origin => Web.router s.config proxy origin
     env := some s.env
     server := { App.serverConfig with
-      cores := 2
-      gate := { pending_max := 2048 } } }
+      cores := 0
+      reusePort := true
+      connections_max := 8192
+      accepts_max := 1024
+      gate := { pending_max := 8192 } } }
 
 end PixelPage.Serve

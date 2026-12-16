@@ -318,10 +318,17 @@
       } catch (_) {}
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       setStatus("error", "Reconnecting...");
-      setTimeout(connectWs, wsBackoff);
+      const delay = wsBackoff;
       wsBackoff = Math.min(10000, Math.round(wsBackoff * 1.7));
+      if (ev && ev.code === 1012) {
+        setTimeout(() => {
+          loadCanvasSnapshot().catch(() => {}).finally(connectWs);
+        }, delay);
+      } else {
+        setTimeout(connectWs, delay);
+      }
     };
 
     ws.onerror = () => {

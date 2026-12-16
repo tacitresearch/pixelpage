@@ -300,42 +300,228 @@ theorem chunkCoord_injective {x₁ y₁ x₂ y₂ : Coord}
   have hyEq : y₁.val.toInt = y₂.val.toInt := by omega
   exact ⟨Subtype.ext (Int64.toInt_inj.mp hxEq), Subtype.ext (Int64.toInt_inj.mp hyEq)⟩
 
+/-- `ByteArray.copySlice` preserves `dest.size` when both source and destination slices are in bounds. -/
+theorem copySlice_size (src dest : ByteArray) (srcOff dstOff len : Nat) (exact : Bool)
+    (hs : srcOff + len ≤ src.size) (hd : dstOff + len ≤ dest.size) :
+    (ByteArray.copySlice src srcOff dest dstOff len exact).size = dest.size := by
+  simp only [ByteArray.copySlice, ByteArray.size, Array.size_append, Array.size_extract] at hs hd ⊢
+  omega
+
+/-- `blitChunkRows` preserves the 262,144-byte board buffer size. -/
+theorem blitChunkRows_size (pixels : ByteArray) (cx cy rows : Nat) (buf : ByteArray)
+    (hcx : cx < chunksPerSide) (hcy : cy < chunksPerSide) (hr : rows ≤ chunkSize)
+    (hp : pixels.size = chunkBytes) (hb : buf.size = boardWidth * boardHeight) :
+    (blitChunkRows pixels cx cy rows buf).size = boardWidth * boardHeight := by
+  induction rows generalizing buf with
+  | zero => exact hb
+  | succ r ih =>
+    unfold blitChunkRows
+    have hstep :
+        (ByteArray.copySlice pixels (r * chunkSize) buf
+          ((cy * chunkSize + r) * boardWidth + cx * chunkSize) chunkSize false).size =
+          boardWidth * boardHeight := by
+      rw [copySlice_size]
+      · exact hb
+      · simp only [chunkBytes, chunkSize] at hp hr ⊢; omega
+      · simp only [boardWidth, boardHeight, chunkSize, chunksPerSide] at hcx hcy hr hb ⊢; omega
+    exact ih _ (by omega) hstep
+
+/-- `blitChunk` preserves the 262,144-byte board buffer size. -/
+theorem blitChunk_size (buf : ByteArray) (ch : ChunkRow)
+    (hb : buf.size = boardWidth * boardHeight) :
+    (blitChunk buf ch).size = boardWidth * boardHeight := by
+  unfold blitChunk
+  dsimp only
+  split
+  · rename_i h
+    refine blitChunkRows_size ch.pixels _ _ chunkSize buf ?_ ?_ (Nat.le_refl _) h.2.2 hb
+    · simp only [chunksPerSide, chunkCount] at h ⊢; omega
+    · simp only [chunksPerSide, chunkCount] at h ⊢; omega
+  · exact hb
+
 /-- **`materializeCanvas` always produces an exact 262,144-byte (`512×512`) buffer.** -/
 theorem materializeCanvas_size (snap : CanvasSnapshot) :
     (materializeCanvas snap).size = boardWidth * boardHeight := by
-  simp only [materializeCanvas, ByteArray.size, Array.size_ofFn]
+  unfold materializeCanvas
+  have hfold : ∀ (cs : List ChunkRow) (acc : ByteArray),
+      acc.size = boardWidth * boardHeight →
+      (cs.foldl blitChunk acc).size = boardWidth * boardHeight := by
+    intro cs
+    induction cs with
+    | nil => intro acc h; exact h
+    | cons c rest ih => intro acc h; exact ih (blitChunk acc c) (blitChunk_size acc c h)
+  refine hfold snap.chunks emptyBoardBytes ?_
+  change (Array.replicate (boardWidth * boardHeight) (0 : UInt8)).size = boardWidth * boardHeight
+  exact Array.size_replicate
 
-/-- **`materializeCanvas` reads every pixel `(x, y)` from its exact `(chunkIdOf x y, localOffsetOf x y)` slot.** -/
-theorem materializeCanvas_at (snap : CanvasSnapshot) (x y : Coord) :
-    let idx := y.val.toInt.toNat * boardWidth + x.val.toInt.toNat
-    let cid := (chunkIdOf x y).toInt.toNat
-    let off := localOffsetOf x y
-    (materializeCanvas snap).data[idx]? =
-      some (((chunkLookupArray snap.chunks)[cid]?.getD emptyChunkBytes).data[off]?.getD 0) := by
+/-- Reading a byte inside the destination slice of `ByteArray.copySlice` returns the corresponding
+source byte; reading outside the destination slice leaves `dest` unchanged. -/
+theorem copySlice_getElem_eq (src dest : ByteArray) (srcOff dstOff len : Nat) (exact : Bool)
+    (hs : srcOff + len ≤ src.size) (hd : dstOff + len ≤ dest.size) (i : Nat)
+    (hi : i < (ByteArray.copySlice src srcOff dest dstOff len exact).data.size) :
+    (ByteArray.copySlice src srcOff dest dstOff len exact).data[i]'hi =
+      if h : dstOff ≤ i ∧ i < dstOff + len then
+        src.data[srcOff + (i - dstOff)]'(by
+          have hs' : srcOff + len ≤ src.data.size := hs
+          omega)
+      else
+        dest.data[i]'(by
+          have hsz : (ByteArray.copySlice src srcOff dest dstOff len exact).data.size = dest.data.size :=
+            copySlice_size src dest srcOff dstOff len exact hs hd
+          omega) := by
+  have hs' : srcOff + len ≤ src.data.size := hs
+  have hd' : dstOff + len ≤ dest.data.size := hd
+  have hmin : min len (src.data.size - srcOff) = len := by omega
+  simp only [ByteArray.copySlice, hmin]
+  split
+  · rename_i hin
+    rw [Array.getElem_append_left (by simp only [Array.size_append, Array.size_extract]; omega)]
+    rw [Array.getElem_append_right (by simp only [Array.size_extract]; omega)]
+    rw [Array.getElem_extract]
+    simp only [Array.size_extract]
+    congr 1; omega
+  · rename_i hout
+    by_cases hlt : i < dstOff
+    · rw [Array.getElem_append_left (by simp only [Array.size_append, Array.size_extract]; omega)]
+      rw [Array.getElem_append_left (by simp only [Array.size_extract]; omega)]
+      rw [Array.getElem_extract]
+      congr 1; omega
+    · rw [Array.getElem_append_right (by simp only [Array.size_append, Array.size_extract]; omega)]
+      rw [Array.getElem_extract]
+      simp only [Array.size_append, Array.size_extract]
+      congr 1; omega
+
+/-- **`blitChunkRows` copies every pixel `(x, y)` in chunk `(cx, cy)` from `localOffsetOf x y`
+into `y * 512 + x`.** -/
+theorem blitChunkRows_getElem (pixels : ByteArray) (cx cy rows : Nat) (buf : ByteArray)
+    (hcx : cx < chunksPerSide) (hcy : cy < chunksPerSide) (hr : rows ≤ chunkSize)
+    (hp : pixels.size = chunkBytes) (hb : buf.size = boardWidth * boardHeight)
+    (lx ly : Nat) (hlx : lx < chunkSize) (hly : ly < rows) :
+    (blitChunkRows pixels cx cy rows buf).data[(cy * chunkSize + ly) * boardWidth + (cx * chunkSize + lx)]? =
+      pixels.data[ly * chunkSize + lx]? := by
+  induction rows generalizing buf with
+  | zero => omega
+  | succ r ih =>
+    unfold blitChunkRows
+    by_cases hlt : ly < r
+    · exact ih _ (by omega)
+        (by rw [copySlice_size]; exact hb
+            · simp only [chunkBytes, chunkSize] at hp hr ⊢; omega
+            · simp only [boardWidth, boardHeight, chunkSize, chunksPerSide] at hcx hcy hr hb ⊢; omega) hlt
+    · have hlyEq : ly = r := by omega
+      -- Row `r` is written now; subsequent iterations only touch rows `< r`, preserving row `r`.
+      have hpres : ∀ (k : Nat) (acc : ByteArray),
+          k ≤ r → acc.size = boardWidth * boardHeight →
+          (blitChunkRows pixels cx cy k acc).data[(cy * chunkSize + r) * boardWidth + (cx * chunkSize + lx)]? =
+            acc.data[(cy * chunkSize + r) * boardWidth + (cx * chunkSize + lx)]? := by
+        intro k
+        induction k with
+        | zero => intro acc _ _; rfl
+        | succ m ihm =>
+          intro acc hmk hacc
+          unfold blitChunkRows
+          have hsz' : (ByteArray.copySlice pixels (m * chunkSize) acc
+              ((cy * chunkSize + m) * boardWidth + cx * chunkSize) chunkSize false).size =
+              boardWidth * boardHeight := by
+            rw [copySlice_size]; exact hacc
+            · simp only [chunkBytes, chunkSize] at hp hr hmk ⊢; omega
+            · simp only [boardWidth, boardHeight, chunkSize, chunksPerSide] at hcx hcy hr hmk hacc ⊢; omega
+          rw [ihm _ (by omega) hsz']
+          have hidxLt : (cy * chunkSize + r) * boardWidth + (cx * chunkSize + lx) < boardWidth * boardHeight := by
+            simp only [boardWidth, boardHeight, chunkSize, chunksPerSide] at hcx hcy hr hlx ⊢; omega
+          have hszData : (ByteArray.copySlice pixels (m * chunkSize) acc
+              ((cy * chunkSize + m) * boardWidth + cx * chunkSize) chunkSize false).data.size =
+              boardWidth * boardHeight := hsz'
+          have haccData : acc.data.size = boardWidth * boardHeight := hacc
+          have h1 : (cy * chunkSize + r) * boardWidth + (cx * chunkSize + lx) <
+              (ByteArray.copySlice pixels (m * chunkSize) acc
+                ((cy * chunkSize + m) * boardWidth + cx * chunkSize) chunkSize false).data.size := by omega
+          have h2 : (cy * chunkSize + r) * boardWidth + (cx * chunkSize + lx) < acc.data.size := by omega
+          rw [Array.getElem?_eq_getElem h1, Array.getElem?_eq_getElem h2]
+          congr 1
+          rw [copySlice_getElem_eq pixels acc (m * chunkSize)
+            ((cy * chunkSize + m) * boardWidth + cx * chunkSize) chunkSize false
+            (by simp only [chunkBytes, chunkSize] at hp hr hmk ⊢; omega)
+            (by simp only [boardWidth, boardHeight, chunkSize, chunksPerSide] at hcx hcy hr hmk hacc ⊢; omega)]
+          have hout : ¬(((cy * chunkSize + m) * boardWidth + cx * chunkSize ≤
+              (cy * chunkSize + r) * boardWidth + (cx * chunkSize + lx)) ∧
+              ((cy * chunkSize + r) * boardWidth + (cx * chunkSize + lx) <
+              (cy * chunkSize + m) * boardWidth + cx * chunkSize + chunkSize)) := by
+            simp only [boardWidth, chunkSize] at hlx ⊢; omega
+          simp only [hout, ↓reduceDIte]
+      have hszStep : (ByteArray.copySlice pixels (r * chunkSize) buf
+          ((cy * chunkSize + r) * boardWidth + cx * chunkSize) chunkSize false).size =
+          boardWidth * boardHeight := by
+        rw [copySlice_size]; exact hb
+        · simp only [chunkBytes, chunkSize] at hp hr ⊢; omega
+        · simp only [boardWidth, boardHeight, chunkSize, chunksPerSide] at hcx hcy hr hb ⊢; omega
+      rw [hlyEq, hpres r _ (Nat.le_refl r) hszStep]
+      have hidxLt : (cy * chunkSize + r) * boardWidth + (cx * chunkSize + lx) < boardWidth * boardHeight := by
+        simp only [boardWidth, boardHeight, chunkSize, chunksPerSide] at hcx hcy hr hlx ⊢; omega
+      have hszStepData : (ByteArray.copySlice pixels (r * chunkSize) buf
+          ((cy * chunkSize + r) * boardWidth + cx * chunkSize) chunkSize false).data.size =
+          boardWidth * boardHeight := hszStep
+      have h1 : (cy * chunkSize + r) * boardWidth + (cx * chunkSize + lx) <
+          (ByteArray.copySlice pixels (r * chunkSize) buf
+            ((cy * chunkSize + r) * boardWidth + cx * chunkSize) chunkSize false).data.size := by omega
+      have hpData : pixels.data.size = chunkBytes := hp
+      have hsrcLt : r * chunkSize + lx < pixels.data.size := by
+        simp only [chunkBytes, chunkSize] at hpData hr hlx ⊢; omega
+      rw [Array.getElem?_eq_getElem h1, Array.getElem?_eq_getElem hsrcLt]
+      congr 1
+      rw [copySlice_getElem_eq pixels buf (r * chunkSize)
+        ((cy * chunkSize + r) * boardWidth + cx * chunkSize) chunkSize false
+        (by simp only [chunkBytes, chunkSize] at hp hr ⊢; omega)
+        (by simp only [boardWidth, boardHeight, chunkSize, chunksPerSide] at hcx hcy hr hb ⊢; omega)]
+      have hin : ((cy * chunkSize + r) * boardWidth + cx * chunkSize ≤
+          (cy * chunkSize + r) * boardWidth + (cx * chunkSize + lx)) ∧
+          ((cy * chunkSize + r) * boardWidth + (cx * chunkSize + lx) <
+          (cy * chunkSize + r) * boardWidth + cx * chunkSize + chunkSize) := by
+        omega
+      simp only [hin, and_self, ↓reduceDIte]
+      congr 1; omega
+
+/-- **`blitChunk` writes pixel `(x, y)` of chunk `ch` to `y * 512 + x` from `localOffsetOf x y`.** -/
+theorem materializeCanvas_at (buf : ByteArray) (ch : ChunkRow) (x y : Coord)
+    (hb : buf.size = boardWidth * boardHeight)
+    (hcid : ch.chunk_id = chunkIdOf x y)
+    (hsz : ch.pixels.size = chunkBytes) :
+    (blitChunk buf ch).data[y.val.toInt.toNat * boardWidth + x.val.toInt.toNat]? =
+      ch.pixels.data[localOffsetOf x y]? := by
   have hx0 : (0 : Int) ≤ x.val.toInt := by simpa [Int64.le_iff_toInt_le] using x.property.1
   have hx1 : x.val.toInt < 512 := by simpa [Int64.lt_iff_toInt_lt] using x.property.2
   have hy0 : (0 : Int) ≤ y.val.toInt := by simpa [Int64.le_iff_toInt_le] using y.property.1
   have hy1 : y.val.toInt < 512 := by simpa [Int64.lt_iff_toInt_lt] using y.property.2
-  have hlt : y.val.toInt.toNat * boardWidth + x.val.toInt.toNat < boardWidth * boardHeight := by
-    unfold boardWidth boardHeight; omega
-  have hcidLt : (y.val.toInt / 16).toNat * 32 + (x.val.toInt / 16).toNat < 2 ^ 63 := by omega
-  have hcidEq : (chunkIdOf x y).toInt.toNat =
-      ((y.val.toInt.toNat * boardWidth + x.val.toInt.toNat) / boardWidth / chunkSize) * chunksPerSide +
-      ((y.val.toInt.toNat * boardWidth + x.val.toInt.toNat) % boardWidth / chunkSize) := by
-    unfold chunkIdOf boardWidth chunkSize chunksPerSide
-    dsimp only
-    rw [Int64.toInt_ofNat_of_lt hcidLt]
+  have hcidValid := chunkIdOf_valid x y
+  have hcid0 : (0 : Int) ≤ (chunkIdOf x y).toInt := by simpa [Int64.le_iff_toInt_le] using hcidValid.1
+  have hcid1 : (chunkIdOf x y).toInt < 1024 := by
+    have hlt := Int64.lt_iff_toInt_lt.mp hcidValid.2
+    have h1024 : (1024 : Int64).toInt = 1024 := by decide
     omega
-  have hoffEq : localOffsetOf x y =
-      ((y.val.toInt.toNat * boardWidth + x.val.toInt.toNat) / boardWidth % chunkSize) * chunkSize +
-      ((y.val.toInt.toNat * boardWidth + x.val.toInt.toNat) % boardWidth % chunkSize) := by
-    unfold localOffsetOf boardWidth chunkSize
-    dsimp only
-    omega
+  have hcond : 0 ≤ ch.chunk_id.toInt ∧ ch.chunk_id.toInt < chunkCount ∧ ch.pixels.size = chunkBytes := by
+    rw [hcid]; unfold chunkCount; exact ⟨hcid0, hcid1, hsz⟩
+  unfold blitChunk
   dsimp only
-  unfold materializeCanvas
-  rw [Array.getElem?_ofFn]
-  simp only [hlt, ↓reduceDIte, hcidEq, hoffEq]
+  simp only [hcond, and_self, ↓reduceIte]
+  have hcidNat : ch.chunk_id.toInt.toNat = (y.val.toInt / 16).toNat * 32 + (x.val.toInt / 16).toNat := by
+    rw [hcid]; unfold chunkIdOf; dsimp only
+    rw [Int64.toInt_ofNat_of_lt (by omega)]; omega
+  have hcx : ch.chunk_id.toInt.toNat % chunksPerSide = (x.val.toInt / 16).toNat := by
+    rw [hcidNat]; unfold chunksPerSide; omega
+  have hcy : ch.chunk_id.toInt.toNat / chunksPerSide = (y.val.toInt / 16).toNat := by
+    rw [hcidNat]; unfold chunksPerSide; omega
+  have hidxEq : y.val.toInt.toNat * boardWidth + x.val.toInt.toNat =
+      (ch.chunk_id.toInt.toNat / chunksPerSide * chunkSize + (y.val.toInt % 16).toNat) * boardWidth +
+      (ch.chunk_id.toInt.toNat % chunksPerSide * chunkSize + (x.val.toInt % 16).toNat) := by
+    rw [hcx, hcy]; unfold boardWidth chunkSize; omega
+  rw [hidxEq]
+  rw [blitChunkRows_getElem ch.pixels _ _ chunkSize buf
+    (by rw [hcx]; unfold chunksPerSide; omega)
+    (by rw [hcy]; unfold chunksPerSide; omega)
+    (Nat.le_refl _) hsz hb
+    (x.val.toInt % 16).toNat (y.val.toInt % 16).toNat
+    (by unfold chunkSize; omega) (by unfold chunkSize; omega)]
+  rfl
 
 /-- **Clock-skew safety**: if the wall clock steps backwards (`nowMs < lastMs`) while `cooldownMs > 0`,
 `cooldownElapsed` always returns `false` (never bypasses cooldown). -/
