@@ -38,11 +38,11 @@ private def appJs : String := include_str "../assets/app.js"
 
 /-- Embedded stylesheet (`assets/style.css`). -/
 def stylesheet : Http.Static.Asset :=
-  Http.Static.Asset.ofText ["style.css"] styleCss (cacheControl := "no-cache")
+  Http.Static.Asset.ofText ["style.css"] styleCss
 
 /-- Embedded canvas & WebSocket client script (`assets/app.js`). -/
 def appScript : Http.Static.Asset :=
-  Http.Static.Asset.ofText ["app.js"] appJs (cacheControl := "no-cache")
+  Http.Static.Asset.ofText ["app.js"] appJs
 
 /-- Typed HTML element IDs referenced by `assets/app.js`. -/
 def viewportId : Html.Id := .lit "viewport"
@@ -176,14 +176,14 @@ def homeHandler : Http.ReadHandlerM PixelPageDb PixelError Http.Response :=
 /-- `GET /api/canvas`: materialize all non-empty chunks into a 256 KiB binary buffer and attach
 the latest event id in `X-PixelPage-Cursor`. -/
 def canvasHandler : Http.ReadHandlerM PixelPageDb PixelError Http.Response := do
-  match ← Http.HandlerM.query (loadCanvas.mapError (fun e => nomatch e)) with
+  match ← Http.HandlerM.query loadCanvas.ofTotal with
   | .ok snap =>
     let raw := materializeCanvas snap
     return {
       status := 200
       headers := [
         ("content-type", "application/octet-stream"),
-        ("cache-control", "no-store"),
+        ("cache-control", "public, max-age=1, stale-while-revalidate=5"),
         ("x-pixelpage-cursor", toString snap.cursor)
       ]
       body := raw
@@ -195,7 +195,7 @@ def canvasHandler : Http.ReadHandlerM PixelPageDb PixelError Http.Response := do
 def cooldownHandler (config : Config) (proxy : TrustedProxyConfig) (req : Http.Request) :
     Http.ReadHandlerM PixelPageDb PixelError Http.Response := do
   let actor := actorKeyOf proxy req
-  match ← Http.HandlerM.query ((checkCooldown config.cooldownMs actor).mapError (fun e => nomatch e)) with
+  match ← Http.HandlerM.query (checkCooldown config.cooldownMs actor).ofTotal with
   | .ok remaining =>
     return Http.Response.ofJson ({ cooldown_ms := config.cooldownMs.val, remaining_ms := remaining } : CooldownStatusResponse)
   | .error _ =>
@@ -275,7 +275,7 @@ def readSubRouter (config : Config) (proxy : TrustedProxyConfig) (origin : Strin
           else
             let rows ← eventsAfter startCursor 256
             return (true, startCursor, rows)
-        match ← Http.HandlerM.query (checkAndRead.mapError (fun e => nomatch e)) with
+        match ← Http.HandlerM.query checkAndRead.ofTotal with
         | .ok (false, latestId, _) =>
           return .accept latestId [.text "{\"resync\":true}"]
         | .ok (true, _, rows) =>
@@ -284,9 +284,14 @@ def readSubRouter (config : Config) (proxy : TrustedProxyConfig) (origin : Strin
         | .error _ =>
           return .reject (Http.Response.text "failed to open pixel stream" 500))
       (onMessage := fun _ _ _ => return .close 1003 "push-only pixel stream")
-      (watch := some fun _ cursor => do
-        let rows ← (eventsAfter cursor 256).mapError (fun e => nomatch e)
-        return deltaStep cursor rows)
+      (watch := WsWatch.topicTotal
+        (subscribe := fun _ cursor => { topic := "canvas", initCursor := cursor })
+        (poll := fun _ _ cursor => do
+          let rows ← eventsAfter cursor 256
+          match rows.getLast? with
+          | none => return []
+          | some last => return [{ cursor := last.id, frames := [encodeEventBatch rows] }])
+        (advance := fun _ nextCursor => nextCursor))
       (config := wsConfig),
     .static "assets" [stylesheet, appScript]
   ]
@@ -305,10 +310,10 @@ def writeSubRouter (config : Config) (proxy : TrustedProxyConfig) (origin : Stri
 /-- Complete PixelPage router for `origin`. -/
 def router (config : Config) (proxy : TrustedProxyConfig) (origin : String)
     (enableRateLimit : Bool := true) : Router :=
-  { Http.Router.of
-      [ (readSubRouter config proxy origin).mount
-      , (writeSubRouter config proxy origin enableRateLimit).mount ] with
-    proxy := proxy
-    rateLimit := if enableRateLimit then some globalRateLimit else none }
+  Http.Router.of
+    [ (readSubRouter config proxy origin).mount
+    , (writeSubRouter config proxy origin enableRateLimit).mount ]
+    (proxy := proxy)
+    (rateLimit := if enableRateLimit then some globalRateLimit else none)
 
 end PixelPage.Web

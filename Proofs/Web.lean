@@ -23,27 +23,14 @@ theorem router_routesDisjoint (config : Config) (proxy : TrustedProxyConfig) (or
 theorem router_enforces_csrf (config : Config) (proxy : TrustedProxyConfig) (origin : String)
     (enableRateLimit : Bool) (req : Request)
     (hmut : req.method.isMutating = true) (hbad : req.sameOrigin origin = false) :
-    ((router config proxy origin enableRateLimit).decide req).isDone = true := by
-  refine Router.forall_mutating_routes _ req hmut (fun ep hmem => ?_)
-  have hmem' : ep ∈ (Http.Router.of
-      [ (readSubRouter config proxy origin).mount
-      , (writeSubRouter config proxy origin enableRateLimit).mount ]).endpoints := hmem
-  revert hmem'
-  refine Router.forall_mem_of (P := fun ep =>
-      ep.matchesReq ((router config proxy origin enableRateLimit).normalizeReq req) = true →
-      (ep.auth = AuthMode.required ∧
-        ep.verifyOk ((router config proxy origin enableRateLimit).normalizeReq req) = false) ∨
-      ((ep.policy).csrf = true ∧
-        ep.csrfOk ((router config proxy origin enableRateLimit).normalizeReq req) = false))
-    (fun sub hsub ep hep hm => ?_) ep
-  simp only [List.mem_cons, List.not_mem_nil, or_false] at hsub
-  rcases hsub with rfl | rfl
-  · rw [Router.normalizeReq_strict (router config proxy origin enableRateLimit) req] at hm ⊢
-    exact .inr (SubRouter.csrf_of_mem_mount _ rfl hep hmut hm
-      (AuthScheme.checkCsrf_cross_origin _ req rfl rfl hbad rfl))
-  · rw [Router.normalizeReq_strict (router config proxy origin enableRateLimit) req] at hm ⊢
-    exact .inr (SubRouter.csrf_of_mem_mount _ rfl hep hmut hm
-      (AuthScheme.checkCsrf_cross_origin _ req rfl rfl hbad rfl))
+    ((router config proxy origin enableRateLimit).decide req).isDone = true :=
+  Router.enforces_csrf_of_subrouters req hmut fun sub hsub ep hep hm => by
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hsub
+    rcases hsub with rfl | rfl
+    · exact SubRouter.csrf_of_mem_mount _ rfl hep hmut hm
+        (AuthScheme.checkCsrf_cross_origin _ req rfl rfl hbad rfl)
+    · exact SubRouter.csrf_of_mem_mount _ rfl hep hmut hm
+        (AuthScheme.checkCsrf_cross_origin _ req rfl rfl hbad rfl)
 
 /-- **Wrong HTTP method on a served path returns `405 Method Not Allowed`.** -/
 theorem router_405_on_wrong_method (config : Config) (proxy : TrustedProxyConfig) (origin : String)
