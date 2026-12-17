@@ -590,42 +590,114 @@ class KeepAlivePool:
 
 
 class VoidInvasion:
-    """Organic creeping black-and-crimson Void tendril that periodically invades a random patch."""
+    """Continuous multi-front creeping Void (3 simultaneous organic tendrils) that constantly
+    erupts across different quadrants and forces faction defenders into live turf battles."""
 
-    def __init__(self):
+    def __init__(self, num_fronts: int = 3):
         self.rng = random.Random(777)
+        self.num_fronts = num_fronts
         self.active = False
-        self.frontier: list[tuple[int, int]] = []
-        self.visited: set[tuple[int, int]] = set()
-        self.started_at = 0.0
+        self.fronts: list[dict] = []
+
+    def _spawn_front(self, now: float) -> dict:
+        sx, sy = self.rng.randint(0, BOARD_W - 1), self.rng.randint(0, BOARD_H - 1)
+        return {
+            "frontier": [(sx, sy)],
+            "visited": {(sx, sy)},
+            "started_at": now,
+            "limit": self.rng.randint(2500, 5000),
+            "palette": self.rng.choice([(4, 6, 5), (4, 23, 24), (4, 6, 26)]),
+        }
 
     def maybe_cycle(self):
         now = time.monotonic()
-        if not self.active and now - self.started_at > 50.0:
-            self.active = True
-            self.started_at = now
-            sx, sy = self.rng.randint(0, 511), self.rng.randint(0, 511)
-            self.frontier = [(sx, sy)]
-            self.visited = {(sx, sy)}
-        elif self.active and (now - self.started_at > 35.0 or len(self.visited) > 1800):
-            self.active = False
-            self.started_at = now
-            self.frontier.clear()
-            self.visited.clear()
+        self.active = True
+        while len(self.fronts) < self.num_fronts:
+            self.fronts.append(self._spawn_front(now))
+        for i, fr in enumerate(self.fronts):
+            if not fr["frontier"] or len(fr["visited"]) > fr["limit"] or (now - fr["started_at"] > 30.0):
+                self.fronts[i] = self._spawn_front(now)
 
     def next_pixel(self) -> tuple[int, int, int] | None:
-        if not self.active or not self.frontier:
+        if not self.active or not self.fronts:
             return None
-        idx = self.rng.randrange(len(self.frontier))
-        x, y = self.frontier.pop(idx)
+        fr = self.fronts[self.rng.randrange(len(self.fronts))]
+        frontier = fr["frontier"]
+        if not frontier:
+            return None
+        idx = self.rng.randrange(len(frontier))
+        x, y = frontier.pop(idx)
+        visited = fr["visited"]
         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             nx, ny = (x + dx) % BOARD_W, (y + dy) % BOARD_H
-            if (nx, ny) not in self.visited and self.rng.random() < 0.62:
-                self.visited.add((nx, ny))
-                self.frontier.append((nx, ny))
-        # Classic r/place Void: obsidian black core with crimson/magenta tendrils
-        c = 4 if self.rng.random() < 0.78 else (6 if self.rng.random() < 0.65 else 5)
+            if (nx, ny) not in visited and self.rng.random() < 0.65:
+                visited.add((nx, ny))
+                frontier.append((nx, ny))
+        c0, c1, c2 = fr["palette"]
+        r = self.rng.random()
+        c = c0 if r < 0.72 else (c1 if r < 0.90 else c2)
         return (x, y, c)
+
+
+class TurfWarRaids:
+    """Dynamic r/place skirmish events (rainbow roads, rival flag pushes, neon checkerboard waves)
+    that continuously contest live patches of the board so the canvas never sits static."""
+
+    RAINBOW = [6, 7, 8, 9, 12, 18, 21, 24]
+
+    def __init__(self, num_raids: int = 2):
+        self.rng = random.Random(1337)
+        self.num_raids = num_raids
+        self.raids: list[dict] = []
+
+    def _spawn_raid(self, now: float) -> dict:
+        kind = self.rng.choice(["rainbow_road", "stripe_push", "glitch_wave"])
+        x0 = self.rng.randint(0, BOARD_W - 1)
+        y0 = self.rng.randint(0, BOARD_H - 1)
+        if kind == "rainbow_road":
+            w, h = self.rng.randint(80, 180), self.rng.randint(16, 28)
+            diag = self.rng.choice([-1, 0, 1])
+            return {"kind": kind, "x0": x0, "y0": y0, "w": w, "h": h, "diag": diag, "started_at": now, "ttl": self.rng.uniform(22.0, 36.0)}
+        if kind == "stripe_push":
+            w, h = self.rng.randint(56, 110), self.rng.randint(36, 72)
+            stripes = self.rng.choice([[6, 0, 17], [18, 9], [11, 0, 6], [26, 28, 0, 19, 18], [4, 9, 6]])
+            return {"kind": kind, "x0": x0, "y0": y0, "w": w, "h": h, "stripes": stripes, "started_at": now, "ttl": self.rng.uniform(24.0, 38.0)}
+        # glitch_wave
+        w, h = self.rng.randint(44, 90), self.rng.randint(44, 90)
+        pair = self.rng.choice([(19, 26), (13, 23), (9, 4), (7, 18), (0, 21)])
+        return {"kind": kind, "x0": x0, "y0": y0, "w": w, "h": h, "pair": pair, "started_at": now, "ttl": self.rng.uniform(18.0, 30.0)}
+
+    def maybe_cycle(self):
+        now = time.monotonic()
+        while len(self.raids) < self.num_raids:
+            self.raids.append(self._spawn_raid(now))
+        for i, rd in enumerate(self.raids):
+            if now - rd["started_at"] > rd["ttl"]:
+                self.raids[i] = self._spawn_raid(now)
+
+    def next_pixel(self, board: bytearray) -> tuple[int, int, int] | None:
+        if not self.raids:
+            return None
+        rd = self.raids[self.rng.randrange(len(self.raids))]
+        for _ in range(8):
+            lx = self.rng.randrange(rd["w"])
+            ly = self.rng.randrange(rd["h"])
+            if rd["kind"] == "rainbow_road":
+                x = (rd["x0"] + lx) % BOARD_W
+                y = (rd["y0"] + ly + rd["diag"] * (lx // 3)) % BOARD_H
+                c = self.RAINBOW[(ly * len(self.RAINBOW)) // rd["h"]]
+            elif rd["kind"] == "stripe_push":
+                x = (rd["x0"] + lx) % BOARD_W
+                y = (rd["y0"] + ly) % BOARD_H
+                stripes = rd["stripes"]
+                c = stripes[(ly * len(stripes)) // rd["h"]]
+            else:
+                x = (rd["x0"] + lx) % BOARD_W
+                y = (rd["y0"] + ly) % BOARD_H
+                c = rd["pair"][(lx // 2 + ly // 2) & 1]
+            if board[y * BOARD_W + x] != c:
+                return (x, y, c)
+        return None
 
 
 def _openai_json_post(api_key: str, url: str, body: dict, timeout: float = 90.0) -> dict:
@@ -889,9 +961,10 @@ async def run():
     idle_grace_s = float(os.environ.get("BOT_IDLE_GRACE_S", "20.0"))
     pool_size = int(os.environ.get("BOT_POOL_SIZE", "24"))
     always_on = os.environ.get("BOT_ALWAYS_ON", "0") == "1"
-    max_ai_per_hour = int(os.environ.get("MAX_AI_MURALS_PER_HOUR", "6"))
-    max_ai_per_day = int(os.environ.get("MAX_AI_MURALS_PER_DAY", "30"))
-    max_ai_active = int(os.environ.get("MAX_AI_MURALS_ACTIVE", "12"))
+    max_ai_per_hour = int(os.environ.get("MAX_AI_MURALS_PER_HOUR", "36"))
+    max_ai_per_day = int(os.environ.get("MAX_AI_MURALS_PER_DAY", "180"))
+    max_ai_active = int(os.environ.get("MAX_AI_MURALS_ACTIVE", "18"))
+    replicas = max(1, int(os.environ.get("PIXELPAGE_REPLICAS", "1")))
 
     parsed = urlparse(target_url)
     host = parsed.hostname or "127.0.0.1"
@@ -900,7 +973,8 @@ async def run():
     pool = KeepAlivePool(host, port, pool_size)
     board = bytearray(BOARD_W * BOARD_H)
     factions: list[Faction] = build_starter_factions()
-    void = VoidInvasion()
+    void = VoidInvasion(num_fronts=3)
+    raids = TurfWarRaids(num_raids=2)
 
     stop_ev = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -1068,12 +1142,12 @@ async def run():
                 except Exception as exc:
                     state["ai_errors"] += 1
                     print(f"[ai_director] error: {exc}", flush=True)
-            # Seed first 3 AI pieces briskly (20s apart) so multiple multi-squad pieces build concurrently,
+            # Seed first 4 AI pieces briskly (15s apart) so multiple multi-squad pieces build concurrently,
             # then settle into the steady hourly cadence.
-            if state["ai_generated"] < 3:
-                interval = 20.0
+            if state["ai_generated"] < 4:
+                interval = 15.0
             else:
-                interval = max(45.0, 3600.0 / max(1, max_ai_per_hour))
+                interval = max(30.0, 3600.0 / max(1, max_ai_per_hour))
             try:
                 await asyncio.wait_for(stop_ev.wait(), timeout=interval)
             except asyncio.TimeoutError:
@@ -1087,7 +1161,8 @@ async def run():
             else:
                 total_conns = await scrape_connections(host, port, metrics_token)
                 if total_conns is not None:
-                    own = pool.open_connections + state["ws_open"] + 1
+                    # Divide keep-alive pool across replicas so multi-replica human detection stays accurate
+                    own = (pool.open_connections // replicas) + state["ws_open"] + 1
                     humans = max(0, total_conns - own)
                     state["real_humans"] = humans
                     now = time.monotonic()
@@ -1100,6 +1175,7 @@ async def run():
                             await pool.close_all()
             if state["active_bots"] > 0:
                 void.maybe_cycle()
+                raids.maybe_cycle()
             now = time.monotonic()
             if now - last_log >= 15.0:
                 last_log = now
@@ -1166,10 +1242,14 @@ async def run():
                 except asyncio.TimeoutError:
                     pass
                 continue
-            # 5% of bots serve the creeping Void when active
+            # ~12% of bots drive multi-front creeping Void tendrils; ~12% run dynamic turf-war raids;
+            # ~76% build and defend coordinated multi-squad AI cutouts, graffiti, flags, and murals.
             target: tuple[int, int, int] | None = None
-            if bot_id % 20 == 0 and void.active:
+            role = bot_id % 25
+            if role < 3 and void.active:
                 target = void.next_pixel()
+            elif role < 6:
+                target = raids.next_pixel(board)
             if target is None:
                 # Re-roll assignment if a fresh AI mural dropped (35% recruitment wave) or turns expired
                 if state["ai_generated"] != last_seen_ai:
