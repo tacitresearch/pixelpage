@@ -222,17 +222,43 @@ class Faction:
     created_at: float = field(default_factory=time.monotonic)
     is_ai: bool = False
     mode: str = "scene"
+    num_squads: int = 1  # 1..5 coordinated agent teams splitting this piece spatially
     outline_pixels: list[tuple[int, int, int]] = field(default_factory=list, repr=False)
     fill_pixels: list[tuple[int, int, int]] = field(default_factory=list, repr=False)
+    squad_outlines: list[list[tuple[int, int, int]]] = field(default_factory=list, repr=False)
+    squad_fills: list[list[tuple[int, int, int]]] = field(default_factory=list, repr=False)
+
+    def _sector_for(self, x: int, y: int) -> int:
+        k = max(1, min(5, self.num_squads))
+        if k == 1:
+            return 0
+        lx = (x - self.x0) % BOARD_W
+        ly = (y - self.y0) % BOARD_H
+        nx = lx / max(1, self.w)
+        ny = ly / max(1, self.h)
+        if k == 2:
+            return (0 if nx < 0.5 else 1) if self.w >= self.h else (0 if ny < 0.5 else 1)
+        if k == 3:
+            t = nx if self.w >= self.h else ny
+            return 0 if t < 1 / 3 else (1 if t < 2 / 3 else 2)
+        if k == 4:
+            return (0 if nx < 0.5 else 1) + (0 if ny < 0.5 else 2)
+        # k == 5: center hero squad + 4 outer quadrants (NW, NE, SW, SE)
+        if 0.28 <= nx <= 0.72 and 0.28 <= ny <= 0.72:
+            return 4
+        return (0 if nx < 0.5 else 1) + (0 if ny < 0.5 else 2)
 
     def __post_init__(self):
-        # Partition pixels into silhouette/dark outline pixels vs interior fill pixels
-        # so bots sketch the silhouette first before filling in colors.
+        # Partition pixels into silhouette/dark outline pixels vs interior fill pixels,
+        # and split across `num_squads` (1..5) coordinated spatial sectors.
+        self.num_squads = max(1, min(5, self.num_squads))
         if not self.pixels:
             return
         coords = {(x, y) for x, y, _ in self.pixels}
         outlines: list[tuple[int, int, int]] = []
         fills: list[tuple[int, int, int]] = []
+        sq_out: list[list[tuple[int, int, int]]] = [[] for _ in range(self.num_squads)]
+        sq_fill: list[list[tuple[int, int, int]]] = [[] for _ in range(self.num_squads)]
         for x, y, c in self.pixels:
             is_dark = c in (3, 4, 5)
             is_edge = (
@@ -241,12 +267,17 @@ class Faction:
                 or (x, (y - 1) % BOARD_H) not in coords
                 or (x, (y + 1) % BOARD_H) not in coords
             )
+            sid = self._sector_for(x, y)
             if is_dark or is_edge:
                 outlines.append((x, y, c))
+                sq_out[sid].append((x, y, c))
             else:
                 fills.append((x, y, c))
+                sq_fill[sid].append((x, y, c))
         self.outline_pixels = outlines or self.pixels
         self.fill_pixels = fills or self.pixels
+        self.squad_outlines = [s or self.outline_pixels for s in sq_out]
+        self.squad_fills = [s or self.fill_pixels for s in sq_fill]
 
 
 def make_banner(name: str, text: str, x0: int, y0: int, bg: int, fg: int, border: int = 4, scale: int = 2, priority: int = 18) -> Faction:
@@ -796,8 +827,15 @@ def generate_ai_mural_sync(
         )
         mode = "scene"
     abs_pixels = [((x0 + lx) % BOARD_W, (y0 + ly) % BOARD_H, c) for lx, ly, c in rel_pixels]
-    # Higher priority for newer AI pieces; larger pieces get slightly more bots so they finish briskly
-    prio = 36 if tier_name == "large" else (30 if tier_name == "medium" else 24)
+    # Coordinated squad distribution (1..5 agents/crews splitting the same piece spatially)
+    if tier_name == "micro":
+        num_squads = random.choices([1, 2], weights=[0.65, 0.35], k=1)[0]
+    elif tier_name == "medium":
+        num_squads = random.choices([1, 2, 3, 4], weights=[0.10, 0.35, 0.40, 0.15], k=1)[0]
+    else:
+        num_squads = random.choices([3, 4, 5], weights=[0.25, 0.40, 0.35], k=1)[0]
+    # Priority scales with squad count so multi-squad murals recruit proportionally more builders
+    prio = (24 if tier_name == "micro" else (30 if tier_name == "medium" else 36)) + num_squads * 3
     fac = Faction(
         name=f"AI:{name}",
         x0=x0,
@@ -808,8 +846,9 @@ def generate_ai_mural_sync(
         priority=prio,
         is_ai=True,
         mode=mode,
+        num_squads=num_squads,
     )
-    meta = f"{persona_name} | {tier_name}/{mode} | {len(abs_pixels)}px | {reason}"
+    meta = f"{persona_name} | {tier_name}/{mode} | squads={num_squads} | {len(abs_pixels)}px | {reason}"
     return fac, meta
 
 
@@ -1029,8 +1068,12 @@ async def run():
                 except Exception as exc:
                     state["ai_errors"] += 1
                     print(f"[ai_director] error: {exc}", flush=True)
-            # Wait before next AI mural (spread evenly across the hour)
-            interval = max(45.0, 3600.0 / max(1, max_ai_per_hour))
+            # Seed first 3 AI pieces briskly (20s apart) so multiple multi-squad pieces build concurrently,
+            # then settle into the steady hourly cadence.
+            if state["ai_generated"] < 3:
+                interval = 20.0
+            else:
+                interval = max(45.0, 3600.0 / max(1, max_ai_per_hour))
             try:
                 await asyncio.wait_for(stop_ev.wait(), timeout=interval)
             except asyncio.TimeoutError:
@@ -1072,32 +1115,36 @@ async def run():
             except asyncio.TimeoutError:
                 pass
 
-    def pick_target_pixel(bot_id: int, rng: random.Random) -> tuple[int, int, int] | None:
-        # 5% of bots serve the creeping Void when active
-        if bot_id % 20 == 0 and void.active:
-            vp = void.next_pixel()
-            if vp is not None:
-                return vp
-        # Weighted selection across factions (newer AI cutouts, graffiti & murals get higher priority)
-        if not factions:
+    def _probe_faction_sector(fac: Faction, squad_id: int, rng: random.Random) -> tuple[int, int, int] | None:
+        if not fac.pixels:
             return None
-        weights = [f.priority for f in factions]
-        for _ in range(4):
-            fac = rng.choices(factions, weights=weights, k=1)[0]
-            if not fac.pixels:
+        sid = squad_id % max(1, fac.num_squads)
+        # First work on this squad's own spatial sector (outline-first 75% of the time),
+        # then pitch in on sibling squads of the same piece once our sector is complete.
+        own_out = fac.squad_outlines[sid]
+        own_fill = fac.squad_fills[sid]
+        pools = (
+            (own_out, own_fill, fac.outline_pixels, fac.fill_pixels)
+            if rng.random() < 0.75
+            else (own_fill, own_out, fac.fill_pixels, fac.outline_pixels)
+        )
+        for pxs in pools:
+            n = len(pxs)
+            if n == 0:
                 continue
-            # Outline-first painting: 75% of the time probe silhouette/dark outline pixels first
-            # so characters and graffiti visibly sketch their outline before filling with color.
-            pools = (fac.outline_pixels, fac.fill_pixels) if rng.random() < 0.75 else (fac.fill_pixels, fac.outline_pixels)
-            for pxs in pools:
-                n = len(pxs)
-                if n == 0:
-                    continue
-                for _ in range(12):
-                    x, y, c = pxs[rng.randrange(n)]
-                    if board[y * BOARD_W + x] != c:
-                        return (x, y, c)
+            for _ in range(10):
+                x, y, c = pxs[rng.randrange(n)]
+                if board[y * BOARD_W + x] != c:
+                    return (x, y, c)
         return None
+
+    def pick_assignment(rng: random.Random) -> tuple[Faction | None, int]:
+        if not factions:
+            return None, 0
+        weights = [f.priority for f in factions]
+        fac = rng.choices(factions, weights=weights, k=1)[0]
+        squad_id = rng.randrange(max(1, fac.num_squads))
+        return fac, squad_id
 
     async def bot_worker(bot_id: int):
         rng = random.Random(bot_id * 7919 + 31)
@@ -1107,6 +1154,10 @@ async def run():
             "Content-Type": "application/json",
             "X-Forwarded-For": ip,
         }
+        assigned_fac: Faction | None = None
+        assigned_squad = 0
+        turns_left = 0
+        last_seen_ai = 0
         await asyncio.sleep(rng.uniform(0.0, cooldown_s))
         while not stop_ev.is_set():
             if bot_id >= state["active_bots"]:
@@ -1115,7 +1166,32 @@ async def run():
                 except asyncio.TimeoutError:
                     pass
                 continue
-            target = pick_target_pixel(bot_id, rng)
+            # 5% of bots serve the creeping Void when active
+            target: tuple[int, int, int] | None = None
+            if bot_id % 20 == 0 and void.active:
+                target = void.next_pixel()
+            if target is None:
+                # Re-roll assignment if a fresh AI mural dropped (35% recruitment wave) or turns expired
+                if state["ai_generated"] != last_seen_ai:
+                    last_seen_ai = state["ai_generated"]
+                    if rng.random() < 0.35:
+                        assigned_fac = None
+                if assigned_fac is None or turns_left <= 0 or assigned_fac not in factions:
+                    assigned_fac, assigned_squad = pick_assignment(rng)
+                    turns_left = rng.randint(6, 16)
+                if assigned_fac is not None:
+                    target = _probe_faction_sector(assigned_fac, assigned_squad, rng)
+                    turns_left -= 1
+                # If our assigned mural is currently intact, try up to 3 other factions before idling
+                if target is None:
+                    for _ in range(3):
+                        alt_fac, alt_sq = pick_assignment(rng)
+                        if alt_fac is not None:
+                            target = _probe_faction_sector(alt_fac, alt_sq, rng)
+                            if target is not None:
+                                assigned_fac, assigned_squad = alt_fac, alt_sq
+                                turns_left = rng.randint(6, 14)
+                                break
             if target is None:
                 # Everything checked is currently intact — patrol again shortly
                 try:
