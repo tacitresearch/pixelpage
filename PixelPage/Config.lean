@@ -59,6 +59,7 @@ structure Setup where
   env : App.EnvConfig
   config : Config
   trustedCidrs : TrustedCidrs
+  metricsToken : Option String := none
 
 open Environment in
 /-- The `Environment.Reader` for `pixelpage`: `pixelpage --env-example` prints every variable it
@@ -70,6 +71,9 @@ def setup : Reader Setup := do
     (doc := "Per-IP pixel placement cooldown in milliseconds (0 to 3600000; default 5000).")
   let trustedCidrs ← get "PIXELPAGE_TRUSTED_CIDRS" ({ cidrs := [] } : TrustedCidrs)
     (doc := "Comma-separated trusted proxy CIDRs whose X-Forwarded-For headers are read (e.g. Railway edge proxy).")
-  return { env, config := { cooldownMs }, trustedCidrs }
+  let metricsTokRaw ← get "PIXELPAGE_METRICS_TOKEN" ""
+    (doc := "Optional Bearer token enabling private /metrics scraping for internal workers (empty = loopback only).")
+  let metricsToken := if metricsTokRaw.trimAscii.toString.isEmpty then none else some metricsTokRaw.trimAscii.toString
+  return { env, config := { cooldownMs }, trustedCidrs, metricsToken }
 
 end PixelPage

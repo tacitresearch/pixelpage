@@ -25,6 +25,10 @@ def app (s : Setup) : App.Config PixelPageDb PixelError Cmd :=
       reusePort := true
       connections_max := 8192
       accepts_max := 1024
-      gate := { pending_max := 8192 } } }
+      gate := { pending_max := 8192 }
+      ops := { App.serverConfig.ops with
+        metricsAccess := match s.metricsToken with
+          | some tok => .token tok
+          | none => .loopback } } }
 
 end PixelPage.Serve
