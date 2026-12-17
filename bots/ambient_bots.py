@@ -35,6 +35,7 @@ import os
 import random
 import re
 import signal
+import socket
 import struct
 import time
 import urllib.error
@@ -499,8 +500,22 @@ def build_starter_factions() -> list[Faction]:
     return factions
 
 
+def resolve_replica_ips(host: str, port: int) -> list[str]:
+    """Resolve all unique IPv6/IPv4 addresses for `host` (e.g. Railway multi-replica internal DNS)."""
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        ips: list[str] = []
+        for info in infos:
+            ip = info[4][0]
+            if ip not in ips:
+                ips.append(ip)
+        return ips or [host]
+    except Exception:
+        return [host]
+
+
 class KeepAlivePool:
-    """Bounded HTTP/1.1 keep-alive connection pool."""
+    """Bounded HTTP/1.1 keep-alive connection pool balanced across all replica IPs."""
 
     def __init__(self, host: str, port: int, size: int):
         self.host = host
@@ -508,6 +523,7 @@ class KeepAlivePool:
         self.size = size
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=size)
         self._open_count = 0
+        self._rr = 0
         for _ in range(size):
             self._queue.put_nowait(None)
 
@@ -516,8 +532,11 @@ class KeepAlivePool:
         return self._open_count
 
     async def _connect(self):
+        ips = await asyncio.to_thread(resolve_replica_ips, self.host, self.port)
+        target_ip = ips[self._rr % len(ips)]
+        self._rr += 1
         reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(self.host, self.port), timeout=5.0
+            asyncio.open_connection(target_ip, self.port), timeout=5.0
         )
         self._open_count += 1
         return (reader, writer)
@@ -924,9 +943,9 @@ def generate_ai_mural_sync(
     return fac, meta
 
 
-async def scrape_connections(host: str, port: int, token: str) -> int | None:
+async def _scrape_one_ip(ip: str, host: str, port: int, token: str) -> int | None:
     try:
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=3.0)
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=3.0)
         try:
             hdrs = ["GET /metrics HTTP/1.1", f"Host: {host}:{port}", "Connection: close"]
             if token:
@@ -947,6 +966,16 @@ async def scrape_connections(host: str, port: int, token: str) -> int | None:
                 pass
     except Exception:
         return None
+
+
+async def scrape_connections(host: str, port: int, token: str) -> tuple[int, int] | None:
+    """Scrape `/metrics` across every DNS-resolved replica IP and return `(total_conns, num_replicas)`."""
+    ips = await asyncio.to_thread(resolve_replica_ips, host, port)
+    results = await asyncio.gather(*[_scrape_one_ip(ip, host, port, token) for ip in ips])
+    vals = [v for v in results if v is not None]
+    if not vals:
+        return None
+    return sum(vals), len(vals)
 
 
 async def run():
@@ -1159,10 +1188,10 @@ async def run():
             if always_on:
                 state["active_bots"] = target_bots
             else:
-                total_conns = await scrape_connections(host, port, metrics_token)
-                if total_conns is not None:
-                    # Divide keep-alive pool across replicas so multi-replica human detection stays accurate
-                    own = (pool.open_connections // replicas) + state["ws_open"] + 1
+                scraped = await scrape_connections(host, port, metrics_token)
+                if scraped is not None:
+                    total_conns, n_rep = scraped
+                    own = pool.open_connections + state["ws_open"] + n_rep
                     humans = max(0, total_conns - own)
                     state["real_humans"] = humans
                     now = time.monotonic()
