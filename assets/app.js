@@ -61,10 +61,17 @@
     toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2600);
   }
 
-  function setPixelLocal(x, y, colorIdx) {
+  const pixelVer = new Float64Array(BOARD_W * BOARD_H);
+
+  function setPixelLocal(x, y, colorIdx, eventId = 0) {
     if (x < 0 || x >= BOARD_W || y < 0 || y >= BOARD_H) return;
+    const p = y * BOARD_W + x;
+    if (eventId > 0) {
+      if (eventId <= pixelVer[p]) return;
+      pixelVer[p] = eventId;
+    }
     const rgba = PALETTE_RGBA[colorIdx & 31] || PALETTE_RGBA[0];
-    const i = (y * BOARD_W + x) * 4;
+    const i = p * 4;
     imgData.data[i] = rgba[0];
     imgData.data[i + 1] = rgba[1];
     imgData.data[i + 2] = rgba[2];
@@ -72,7 +79,7 @@
     dirty = true;
   }
 
-  function applyFullBoard(bytes) {
+  function applyFullBoard(bytes, snapCursor = 0) {
     const data = imgData.data;
     const len = Math.min(bytes.length, BOARD_W * BOARD_H);
     for (let p = 0; p < len; p++) {
@@ -83,6 +90,7 @@
       data[i + 2] = rgba[2];
       data[i + 3] = 255;
     }
+    if (snapCursor > 0) pixelVer.fill(snapCursor);
     dirty = true;
   }
 
@@ -264,16 +272,21 @@
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        setPixelLocal(x, y, color);
+        setPixelLocal(x, y, color, typeof data.event_id === "number" ? data.event_id : 0);
         if (typeof data.cooldown_ms === "number" && data.cooldown_ms > 0) {
-          nextAllowedAt = Date.now() + data.cooldown_ms;
+          // Small +250ms margin avoids racing server clock/RTT right as "Ready" appears
+          nextAllowedAt = Date.now() + data.cooldown_ms + 250;
         }
         tickCooldown();
       } else if (res.status === 429) {
-        const waitMs = typeof data.retry_after_ms === "number" ? data.retry_after_ms : 1000;
-        nextAllowedAt = Math.max(nextAllowedAt, Date.now() + waitMs);
+        const hdrSec = parseInt(res.headers.get("retry-after") || "", 10);
+        const waitMs = typeof data.retry_after_ms === "number"
+          ? data.retry_after_ms
+          : (!Number.isNaN(hdrSec) && hdrSec > 0 ? hdrSec * 1000 : 1000);
+        nextAllowedAt = Math.max(nextAllowedAt, Date.now() + waitMs + 150);
         tickCooldown();
-        showToast(`Cooldown: wait ${(waitMs / 1000).toFixed(1)}s`);
+        const label = typeof data.retry_after_ms === "number" ? "Cooldown" : "Rate limited";
+        showToast(`${label}: wait ${(waitMs / 1000).toFixed(1)}s`);
       } else {
         showToast(data.message || `Error ${res.status}`);
       }
@@ -291,7 +304,7 @@
       if (!Number.isNaN(parsed)) cursor = parsed;
     }
     const buf = new Uint8Array(await res.arrayBuffer());
-    applyFullBoard(buf);
+    applyFullBoard(buf, cursor);
   }
 
   async function loadCooldown() {
@@ -300,7 +313,7 @@
       if (!res.ok) return;
       const data = await res.json();
       if (typeof data.remaining_ms === "number" && data.remaining_ms > 0) {
-        nextAllowedAt = Date.now() + data.remaining_ms;
+        nextAllowedAt = Date.now() + data.remaining_ms + 250;
         tickCooldown();
       }
     } catch (_) {}
@@ -365,25 +378,21 @@
             if (Array.isArray(item) && item.length >= 4) {
               const [id, x, y, color] = item;
               if (id > cursor) cursor = id;
-              setPixelLocal(x, y, color);
+              setPixelLocal(x, y, color, id);
             }
           }
         }
       } catch (_) {}
     };
 
-    ws.onclose = (ev) => {
+    ws.onclose = () => {
       wsLive = false;
       setStatus("error", "Reconnecting...");
       const delay = wsBackoff;
       wsBackoff = Math.min(10000, Math.round(wsBackoff * 1.7));
-      if (ev && ev.code === 1012) {
-        setTimeout(() => {
-          loadCanvasSnapshot().catch(() => {}).finally(connectWs);
-        }, delay);
-      } else {
-        setTimeout(connectWs, delay);
-      }
+      setTimeout(() => {
+        loadCanvasSnapshot().catch(() => {}).finally(connectWs);
+      }, delay);
     };
 
     ws.onerror = () => {
