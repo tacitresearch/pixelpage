@@ -61,15 +61,9 @@
     toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2600);
   }
 
-  const pixelVer = new Float64Array(BOARD_W * BOARD_H);
-
-  function setPixelLocal(x, y, colorIdx, eventId = 0) {
+  function setPixelLocal(x, y, colorIdx) {
     if (x < 0 || x >= BOARD_W || y < 0 || y >= BOARD_H) return;
     const p = y * BOARD_W + x;
-    if (eventId > 0) {
-      if (eventId <= pixelVer[p]) return;
-      pixelVer[p] = eventId;
-    }
     const rgba = PALETTE_RGBA[colorIdx & 31] || PALETTE_RGBA[0];
     const i = p * 4;
     imgData.data[i] = rgba[0];
@@ -79,7 +73,7 @@
     dirty = true;
   }
 
-  function applyFullBoard(bytes, snapCursor = 0) {
+  function applyFullBoard(bytes) {
     const data = imgData.data;
     const len = Math.min(bytes.length, BOARD_W * BOARD_H);
     for (let p = 0; p < len; p++) {
@@ -90,7 +84,6 @@
       data[i + 2] = rgba[2];
       data[i + 3] = 255;
     }
-    if (snapCursor > 0) pixelVer.fill(snapCursor);
     dirty = true;
   }
 
