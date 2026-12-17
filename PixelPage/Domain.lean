@@ -79,27 +79,29 @@ structure PlacementResult where
   deriving DecidableEq, Repr
 
 /-- Atomically check `actorKey`'s cooldown, update the target 16×16 chunk, record the new cooldown
-timestamp, and append a `pixel_events` row in one `SERIALIZABLE` transaction (pipelining the
-cooldown and chunk reads into 1 extended-query RTT via `DbM.both`). -/
+timestamp, and append a `pixel_events` row in one `SERIALIZABLE` transaction (pipelining both reads
+into 1 RTT via `DbM.both` and all three writes + `lanes_announced` + `COMMIT` into 1 terminal RTT
+via `DbM.both3`). -/
 def placePixel (cooldownMs : CooldownMs) (actorKey : String) (x y : Coord) (color : ColorIdx) :
     TxnM PixelPageDb PixelError PlacementResult := do
   let now ← DbM.nowMs
   let cid := chunkIdOf x y
-  let (prev?, curChunk?) ← DbM.liftQuery (DbM.both
+  let (prev?, curChunk?) ← DbM.both
     (PixelPageDb.cooldownsRef.get actorKey)
-    (PixelPageDb.chunksRef.get cid))
+    (PixelPageDb.chunksRef.get cid)
   if let some prev := prev? then
     if !cooldownElapsed prev.last_placed_ms now cooldownMs then
       DbM.abort (.cooldown (cooldownRemainingMs prev.last_placed_ms now cooldownMs))
   let offset := localOffsetOf x y
   let curBytes := (curChunk?.map (·.pixels)).getD emptyChunkBytes
   let nextBytes := setChunkPixel curBytes offset color
-  PixelPageDb.chunksRef.upsert_ { chunk_id := cid, pixels := nextBytes, updated_at_ms := now }
-  PixelPageDb.cooldownsRef.upsert_ { actor_key := actorKey, last_placed_ms := now }
   let eventId ← DbM.freshId
   let ev : PixelEvent :=
     { id := eventId, x := x.val, y := y.val, color := color.val, placed_at_ms := now }
-  PixelPageDb.pixel_eventsRef.upsert_ ev
+  let _ ← DbM.both3
+    (PixelPageDb.chunksRef.upsert_ { chunk_id := cid, pixels := nextBytes, updated_at_ms := now })
+    (PixelPageDb.cooldownsRef.upsert_ { actor_key := actorKey, last_placed_ms := now })
+    (PixelPageDb.pixel_eventsRef.upsert_ ev)
   return { event := ev, next_allowed_ms := now + cooldownMs.val }
 
 /-- Prune `pixel_events` older than `cutoffMs`. Keeps `chunks` untouched so durable canvas state
