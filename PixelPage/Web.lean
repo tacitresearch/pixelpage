@@ -144,7 +144,7 @@ def Page : Html :=
       <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no"/>
       <title>"PixelPage — 512×512 Collaborative Canvas"</title>
       <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&display=swap"/>
-      <link rel="stylesheet" href={s!"{stylesheet.url}?v={hash styleCss}"}/>
+      {Html.rawStyle styleCss}
     </head>
     <body>
       <canvas id={viewportId}></canvas>
@@ -306,10 +306,11 @@ def readSubRouter (config : Config) (proxy : TrustedProxyConfig) (origin : Strin
       (watch := WsWatch.topicTotal
         (subscribe := fun _ cursor => { topic := "canvas", initCursor := cursor })
         (poll := fun _ _ cursor => do
-          let rows ← eventsAfter cursor 1024
+          let safeCursor := if cursor > 128 then cursor - 128 else 0
+          let rows ← eventsAfter safeCursor 1024
           match rows.getLast? with
           | none => return []
-          | some last => return [{ cursor := last.id, frames := [encodeEventBatch rows] }])
+          | some last => return [{ cursor := max cursor last.id, frames := [encodeEventBatch rows] }])
         (advance := fun _ nextCursor => nextCursor))
       (config := wsConfig),
     .static "assets" [stylesheet, appScript]
