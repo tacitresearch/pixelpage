@@ -123,6 +123,13 @@ def parseAfterCursor (req : Http.Request) : Int64 :=
     | none => 0
   | none => 0
 
+/-- Drop repeated ids, keeping the first occurrence so commit order is preserved. A single
+announcement batch can name the same `pixel_events` key more than once (observed live: every
+key appeared twice per frame), so dedupe before fetching and encoding. -/
+def dedupIds (ids : List Int64) : List Int64 :=
+  (ids.foldl (init := ((∅ : Std.HashSet Int64), ([] : List Int64))) fun (seen, acc) i =>
+    if seen.contains i then (seen, acc) else (seen.insert i, i :: acc)).2.reverse
+
 /-- Encode a batch of `PixelEvent`s into one compact JSON array frame `[[id,x,y,color],...]`. -/
 def encodeEventBatch (events : List PixelEvent) : WebSocket.Message :=
   let items := events.map fun e => s!"[{e.id},{e.x},{e.y},{e.color}]"
@@ -303,7 +310,7 @@ def readSubRouter (config : Config) (proxy : TrustedProxyConfig) (origin : Strin
           | none => return none
           | some [] => return some []
           | some ids =>
-            let rows ← PixelPageDb.pixel_eventsRef.getManyChunked ids
+            let rows ← PixelPageDb.pixel_eventsRef.getManyChunked (dedupIds ids)
             if rows.isEmpty then return some []
             else return some [encodeEventBatch rows])
         (onLost := fun _ _ => [.text "{\"resync\":true}"]))
