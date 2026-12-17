@@ -54,12 +54,23 @@ structure Config where
   cooldownMs : CooldownMs := defaultCooldownMs
   deriving DecidableEq, Repr
 
+/-- Validated PostgreSQL connection pool maximum (`1..256`, default `24`). -/
+abbrev PoolMax := { n : Nat // 1 ≤ n ∧ n ≤ 256 }
+
+def defaultPoolMax : PoolMax := ⟨24, by decide⟩
+
+instance : Environment.Value PoolMax :=
+  .refine (fun s => s.toNat?.bind fun n =>
+      if h : 1 ≤ n ∧ n ≤ 256 then some ⟨n, h⟩ else none)
+    (toString ·.val) "a whole number between 1 and 256"
+
 /-- Full startup configuration read once from the environment. -/
 structure Setup where
   env : App.EnvConfig
   config : Config
   trustedCidrs : TrustedCidrs
   metricsToken : Option String := none
+  dbPoolMax : PoolMax := defaultPoolMax
 
 open Environment in
 /-- The `Environment.Reader` for `pixelpage`: `pixelpage --env-example` prints every variable it
@@ -74,6 +85,8 @@ def setup : Reader Setup := do
   let metricsTokRaw ← get "PIXELPAGE_METRICS_TOKEN" ""
     (doc := "Optional Bearer token enabling private /metrics scraping for internal workers (empty = loopback only).")
   let metricsToken := if metricsTokRaw.trimAscii.toString.isEmpty then none else some metricsTokRaw.trimAscii.toString
-  return { env, config := { cooldownMs }, trustedCidrs, metricsToken }
+  let dbPoolMax ← get "PIXELPAGE_DB_POOL_MAX" defaultPoolMax
+    (doc := "Maximum PostgreSQL connection pool size (1 to 256; default 24).")
+  return { env, config := { cooldownMs }, trustedCidrs, metricsToken, dbPoolMax }
 
 end PixelPage

@@ -273,7 +273,7 @@ def readSubRouter (config : Config) (proxy : TrustedProxyConfig) (origin : Strin
           if !stillPresent then
             return (false, latestId, [])
           else
-            let rows ← eventsAfter startCursor 256
+            let rows ← eventsAfter startCursor 1024
             return (true, startCursor, rows)
         match ← Http.HandlerM.query checkAndRead.ofTotal with
         | .ok (false, latestId, _) =>
@@ -287,7 +287,7 @@ def readSubRouter (config : Config) (proxy : TrustedProxyConfig) (origin : Strin
       (watch := WsWatch.topicTotal
         (subscribe := fun _ cursor => { topic := "canvas", initCursor := cursor })
         (poll := fun _ _ cursor => do
-          let rows ← eventsAfter cursor 256
+          let rows ← eventsAfter cursor 1024
           match rows.getLast? with
           | none => return []
           | some last => return [{ cursor := last.id, frames := [encodeEventBatch rows] }])
