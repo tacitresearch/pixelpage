@@ -16,6 +16,6 @@ def main (args : List String) : IO UInt32 := do
   App.run
     { Serve.app s with
       stores :=
-        [ Postgres.App.store (pool := { max := 24, waiting_max := 512 })
+        [ Postgres.App.store (pool := { max := s.dbPoolMax.val, waiting_max := 1024 })
         , Sqlite.App.store ] }
     args
