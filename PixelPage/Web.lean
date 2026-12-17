@@ -246,19 +246,12 @@ def placePixelHandler (config : Config) (proxy : TrustedProxyConfig) (req : Http
     | _, _, _ =>
       return Http.Response.ofJson ({ error := "out_of_bounds", message := s!"x,y must be 0..{boardWidth - 1} and color 0..{paletteSize - 1}" } : ErrorResponse) 400
 
-/-- Per-IP token bucket for general reads (burst 30, 10 req/s, bounded to 65,536 keys). -/
+/-- Per-IP anti-flood token bucket sized for 32-core `RateLimitPolicy.forCore` division
+(320 burst / 128 req/s total → 10 burst / 4 req/s per core on 32 vCPUs). Per-pixel cooldowns
+are enforced atomically and globally in PostgreSQL via `placePixel`. -/
 def globalRateLimit : RateLimitPolicy where
   config := {
-    bucket := { burst := 30, count := 10, period_ms := 1000 }
-    keys_max := 65536
-    sweep_ms := 10000
-  }
-  keyOf := fun client _ => some (normalizeIpKey client.clientIp)
-
-/-- Tighter per-IP token bucket for pixel writes (burst 3, 1 req / 2s) in RAM before Postgres. -/
-def writeRateLimit : RateLimitPolicy where
-  config := {
-    bucket := { burst := 3, count := 1, period_ms := 2000 }
+    bucket := { burst := 320, count := 128, period_ms := 1000 }
     keys_max := 65536
     sweep_ms := 10000
   }
@@ -273,7 +266,7 @@ abbrev Router :=
   Http.Router PixelPageDb PixelError Cmd
 
 /-- Read & WebSocket sub-router (`GET /`, `/favicon.ico`, `/api/canvas`, `/api/cooldown`,
-`/ws/pixels`, `/assets/*`). -/
+`/api/stats`, `/ws/pixels`, `/assets/*`). -/
 def readSubRouter (config : Config) (proxy : TrustedProxyConfig) (origin : String) :
     Http.SubRouter PixelPageDb PixelError Cmd where
   name := "pixelpage"
@@ -316,13 +309,14 @@ def readSubRouter (config : Config) (proxy : TrustedProxyConfig) (origin : Strin
     .static "assets" [stylesheet, appScript]
   ]
 
-/-- Write sub-router (`POST /api/pixels`) with same-origin CSRF enforcement and tighter IP rate limit. -/
+/-- Write sub-router (`POST /api/pixels`) with same-origin CSRF enforcement. Per-IP 5s cooldowns
+are enforced atomically in PostgreSQL (`placePixel`), avoiding per-core `forCore` false 429s. -/
 def writeSubRouter (config : Config) (proxy : TrustedProxyConfig) (origin : String)
-    (enableRateLimit : Bool := true) :
+    (_enableRateLimit : Bool := true) :
     Http.SubRouter PixelPageDb PixelError Cmd where
   name := "pixelpage-write"
   auth := { origin := some origin }
-  rateLimit := if enableRateLimit then some writeRateLimit else none
+  rateLimit := none
   endpoints := [
     .write "place-pixel" Routes.placePixel .anon fun r => placePixelHandler config proxy r.request
   ]

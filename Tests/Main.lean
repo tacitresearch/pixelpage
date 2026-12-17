@@ -180,22 +180,23 @@ def loopbackDeep : IO (List (String × Bool)) := do
   let proxyIpv6Ok := u1.status == 200 && u2.status == 429
     && v6a.status == 200 && v6b.status == 429 && v6c.status == 200
 
-  -- 2d. In-memory RateLimitPolicy (enableRateLimit := true): writeRateLimit burst 3 + globalRateLimit burst 30
+  -- 2d. In-memory RateLimitPolicy (enableRateLimit := true): writes rely on DB cooldown (no tight
+  -- writeRateLimit) and globalRateLimit enforces burst 320 per IP in RAM
   let lbRL := Http.Loopback.ofSchema (Web.router zeroCfg {} testOrigin true)
     (cmdHandler zeroCfg).run PixelPageDb.empty
   let (lbW1, w1) := lbRL.send (postPixelFrom 1 1 1 ipA [] 1000)
   let (lbW2, w2) := lbW1.send (postPixelFrom 2 1 2 ipA [] 1000)
   let (lbW3, w3) := lbW2.send (postPixelFrom 3 1 3 ipA [] 1000)
   let (_, w4) := lbW3.send (postPixelFrom 4 1 4 ipA [] 1000)
-  let writeRlOk := w1.status == 200 && w2.status == 200 && w3.status == 200 && w4.status == 429
-  -- Global read limit (burst 30) on ipB
+  let writeRlOk := w1.status == 200 && w2.status == 200 && w3.status == 200 && w4.status == 200
+  -- Global read limit (burst 320) on ipB
   let reqRead : Http.Request := { getCooldown with peerAddr := ipB, arrived_ms := 1000 }
-  let (lbR30, reads30) := (List.range 30).foldl
+  let (lbR320, reads320) := (List.range 320).foldl
     (fun (acc : Http.Loopback PixelPageDb PixelError Cmd × Bool) _ =>
       let (lb', r) := acc.1.send reqRead; (lb', acc.2 && r.status == 200))
     (lbRL, true)
-  let (_, read31) := lbR30.send reqRead
-  let globalRlOk := reads30 && read31.status == 429
+  let (_, read321) := lbR320.send reqRead
+  let globalRlOk := reads320 && read321.status == 429
 
   -- 2e. Retention prunes + WebSocket resync when cursor was pruned
   let idGen : Nat → Int64 := fun i => Int64.ofNat (i + 1)
@@ -237,9 +238,9 @@ def loopbackDeep : IO (List (String × Bool)) := do
       timingOk),
     ("pixelpage: TrustedProxyConfig ignores untrusted XFF spoofing and groups IPv6 by /64",
       proxyIpv6Ok),
-    ("pixelpage: writeRateLimit enforces burst 3 per IP in RAM before DB",
+    ("pixelpage: writes are governed by DB cooldown without tight per-core writeRateLimit",
       writeRlOk),
-    ("pixelpage: globalRateLimit enforces burst 30 per IP in RAM",
+    ("pixelpage: globalRateLimit enforces burst 320 per IP in RAM",
       globalRlOk),
     ("pixelpage: pruneEventsBefore and pruneCooldownsBefore delete old rows while preserving recent rows and chunks",
       pruneOk),
