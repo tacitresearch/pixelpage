@@ -14,8 +14,9 @@ Features:
     pixel-art landmarks (night skyline, sunset mountains, rocket, castle, sprites), and a
     creeping black-and-crimson Void faction.
   - Autonomous OpenAI Director (when `OPENAI_API_KEY` is set):
-      1. `gpt-4o-mini` invents a new faction mural concept and chooses a patch on the board.
-      2. `gpt-image-1` (`quality: low`) generates a bold pixel-art illustration (~$0.01/mural).
+      1. `gpt-6-luna` (configurable via `OPENAI_TEXT_MODEL`) invents a new faction mural concept.
+      2. `gpt-image-2.5-flare` (`quality: low`, ~$0.005/mural, configurable via `OPENAI_IMAGE_MODEL`)
+         generates a bold pixel-art illustration.
       3. Pillow resizes and Floyd-Steinberg dithers it to PixelPage's exact 32-color palette.
       4. A bot squad swarms in to build and defend the new AI-designed mural live!
   - Strict cost & idle guardrails:
@@ -36,6 +37,7 @@ import re
 import signal
 import struct
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
@@ -542,18 +544,27 @@ def _openai_json_post(api_key: str, url: str, body: dict, timeout: float = 90.0)
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")[:300]
+        raise RuntimeError(f"HTTP {e.code} on {url}: {detail}") from e
 
 
-def generate_ai_mural_sync(api_key: str, existing_names: list[str]) -> Faction:
-    """Ask gpt-4o-mini for an iconic r/place mural concept, render via gpt-image-1,
-    and quantize to the exact 32-color PixelPage palette."""
+def generate_ai_mural_sync(
+    api_key: str,
+    existing_names: list[str],
+    text_model: str = "gpt-6-luna",
+    image_model: str = "gpt-image-2.5-flare",
+) -> Faction:
+    """Ask `text_model` (default gpt-6-luna) for an iconic r/place mural concept, render via
+    `image_model` (default gpt-image-2.5-flare), and quantize to the exact 32-color palette."""
     plan_resp = _openai_json_post(
         api_key,
         "https://api.openai.com/v1/chat/completions",
         {
-            "model": "gpt-4o-mini",
+            "model": text_model,
             "response_format": {"type": "json_object"},
             "messages": [
                 {
@@ -574,7 +585,6 @@ def generate_ai_mural_sync(api_key: str, existing_names: list[str]) -> Faction:
                     "content": f"Existing murals: {', '.join(existing_names[-15:])}. Invent the next mural.",
                 },
             ],
-            "temperature": 1.0,
         },
         timeout=30.0,
     )
@@ -590,7 +600,7 @@ def generate_ai_mural_sync(api_key: str, existing_names: list[str]) -> Faction:
         api_key,
         "https://api.openai.com/v1/images/generations",
         {
-            "model": "gpt-image-1",
+            "model": image_model,
             "prompt": (
                 f"{prompt}. Crisp 16-bit pixel art style, bold dark outlines, vibrant saturated colors, "
                 "clean iconic silhouette, full bleed background, no text, no watermark."
@@ -638,6 +648,8 @@ async def run():
     origin = os.environ.get("PIXELPAGE_ORIGIN", "https://pixelpage-production.up.railway.app")
     metrics_token = os.environ.get("PIXELPAGE_METRICS_TOKEN", "")
     openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    openai_text_model = os.environ.get("OPENAI_TEXT_MODEL", "gpt-6-luna").strip()
+    openai_image_model = os.environ.get("OPENAI_IMAGE_MODEL", "gpt-image-2.5-flare").strip()
     target_bots = int(os.environ.get("BOT_TARGET", "2000"))
     cooldown_s = float(os.environ.get("BOT_COOLDOWN_S", "5.3"))
     idle_grace_s = float(os.environ.get("BOT_IDLE_GRACE_S", "20.0"))
@@ -795,7 +807,9 @@ async def run():
             if last_hour < max_ai_per_hour and len(ai_timestamps) < max_ai_per_day:
                 try:
                     names = [f.name for f in factions]
-                    mural = await asyncio.to_thread(generate_ai_mural_sync, openai_key, names)
+                    mural = await asyncio.to_thread(
+                        generate_ai_mural_sync, openai_key, names, openai_text_model, openai_image_model
+                    )
                     ai_timestamps.append(time.time())
                     state["ai_generated"] += 1
                     factions.append(mural)
