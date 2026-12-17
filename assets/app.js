@@ -309,10 +309,30 @@
   // WebSocket live delta stream
   let ws = null;
   let wsBackoff = 500;
+  let wsLive = false;
+  let activeUsers = null;
 
   function setStatus(state, label) {
     statusDot.className = "status-dot" + (state ? " " + state : "");
     statusText.textContent = label;
+  }
+
+  function renderActiveStatus() {
+    if (!wsLive) return;
+    const count = activeUsers === null ? 1 : Math.max(1, activeUsers);
+    setStatus("live", `${count.toLocaleString()} active`);
+  }
+
+  async function refreshStats() {
+    try {
+      const res = await fetch("/api/stats", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (typeof data.active_users === "number") {
+        activeUsers = data.active_users;
+        renderActiveStatus();
+      }
+    } catch (_) {}
   }
 
   function connectWs() {
@@ -322,12 +342,15 @@
     }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const url = `${proto}//${location.host}/ws/pixels?after=${cursor}`;
+    wsLive = false;
     setStatus("", "Connecting...");
     ws = new WebSocket(url);
 
     ws.onopen = () => {
       wsBackoff = 500;
-      setStatus("live", "Live");
+      wsLive = true;
+      renderActiveStatus();
+      refreshStats();
     };
 
     ws.onmessage = (ev) => {
@@ -350,6 +373,7 @@
     };
 
     ws.onclose = (ev) => {
+      wsLive = false;
       setStatus("error", "Reconnecting...");
       const delay = wsBackoff;
       wsBackoff = Math.min(10000, Math.round(wsBackoff * 1.7));
@@ -446,6 +470,8 @@
   loadCanvasSnapshot()
     .then(() => {
       loadCooldown();
+      refreshStats();
+      setInterval(refreshStats, 4000);
       connectWs();
     })
     .catch(() => {

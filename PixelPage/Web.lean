@@ -25,6 +25,9 @@ def canvas : Http.Route Unit := .get ("api" /> Path.seg "canvas")
 /-- `GET /api/cooldown`: remaining cooldown in milliseconds for the caller's IP. -/
 def cooldown : Http.Route Unit := .get ("api" /> Path.seg "cooldown")
 
+/-- `GET /api/stats`: live active user count across all replicas. -/
+def stats : Http.Route Unit := .get ("api" /> Path.seg "stats")
+
 /-- `POST /api/pixels`: place a single pixel `{ x, y, color }`. -/
 def placePixel : Http.Route Unit := .post ("api" /> Path.seg "pixels")
 
@@ -84,6 +87,12 @@ lanes_data structure CooldownErrorResponse where
 lanes_data structure CooldownStatusResponse where
   cooldown_ms : Int64
   remaining_ms : Nat
+  deriving DecidableEq, Repr, ToJson, FromJson
+
+/-- JSON body returned by `GET /api/stats`. -/
+lanes_data structure StatsResponse where
+  active_users : Nat
+  window_ms : Int64
   deriving DecidableEq, Repr, ToJson, FromJson
 
 /-- JSON body returned on `400 Bad Request` / `500` errors. -/
@@ -201,6 +210,15 @@ def cooldownHandler (config : Config) (proxy : TrustedProxyConfig) (req : Http.R
   | .error _ =>
     return Http.Response.ofJson ({ error := "internal", message := "failed to read cooldown" } : ErrorResponse) 500
 
+/-- `GET /api/stats`: return distinct active actors in the last 60s across all replicas. -/
+def statsHandler : Http.ReadHandlerM PixelPageDb PixelError Http.Response := do
+  match ← Http.HandlerM.query countActiveActors.ofTotal with
+  | .ok active =>
+    return (Http.Response.ofJson ({ active_users := active, window_ms := activeWindowMs } : StatsResponse) 200)
+      |>.withHeader "cache-control" "public, max-age=2, stale-while-revalidate=5"
+  | .error _ =>
+    return Http.Response.ofJson ({ error := "internal", message := "failed to read stats" } : ErrorResponse) 500
+
 /-- `POST /api/pixels`: parse JSON `{ x, y, color }`, validate bounds, and commit `Cmd.placePixel`. -/
 def placePixelHandler (config : Config) (proxy : TrustedProxyConfig) (req : Http.Request) :
     Http.HandlerM PixelPageDb PixelError Cmd Http.Response := do
@@ -265,6 +283,7 @@ def readSubRouter (config : Config) (proxy : TrustedProxyConfig) (origin : Strin
     .read "favicon" (.get (Path.seg "favicon.ico")) .anon fun _ => return Http.Response.empty 204,
     .read "canvas" Routes.canvas .anon fun _ => canvasHandler,
     .read "cooldown" Routes.cooldown .anon fun r => cooldownHandler config proxy r.request,
+    .read "stats" Routes.stats .anon fun _ => statsHandler,
     .ws "ws-pixels" Routes.wsPixels .anon
       (onConnect := fun r => do
         let startCursor := parseAfterCursor r.request

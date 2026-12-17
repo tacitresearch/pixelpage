@@ -51,6 +51,16 @@ def checkCooldown (cooldownMs : CooldownMs) (actorKey : String) : QueryM PixelPa
     if cooldownElapsed row.last_placed_ms now cooldownMs then return 0
     else return cooldownRemainingMs row.last_placed_ms now cooldownMs
 
+/-- Window (in milliseconds) within which an actor counts as active (`60,000 ms` = 60 seconds). -/
+def activeWindowMs : Int64 := 60_000
+
+/-- Count distinct actors that placed a pixel within the last `activeWindowMs` (indexed on
+`cooldowns.by_last_placed`, accurate across all replicas). -/
+def countActiveActors : QueryM PixelPageDb Empty Nat := do
+  let now ← DbM.nowMs
+  let cutoff := if now > activeWindowMs then now - activeWindowMs else 0
+  PixelPageDb.cooldownsRef.countWhere (cooldowns.col.last_placed_ms.ge cutoff)
+
 /-- Keyset order for `pixel_events` by ascending `id`. -/
 def eventsById : KeysetOrder pixel_events Int64 :=
   KeysetOrder.of1 pixel_events.col.id .asc
