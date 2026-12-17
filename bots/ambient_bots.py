@@ -9,16 +9,8 @@ Features:
   - Live 512x512 board mirror (`GET /api/canvas` + `/ws/pixels` delta stream) so bots only spend
     cooldowns on pixels that differ from their faction's blueprint, and actively defend/repair
     damaged murals when rivals, the Void, or humans paint over them.
-  - Dense edge-to-edge r/place world: patchwork flags/territories, crisp 5x7 pixel-font banners
-    (LEAN 4, LANES, PIXELPAGE, PROOF, QED, ALT+F4, 404, 0xFF, VOID), detailed multi-color
-    pixel-art landmarks (night skyline, sunset mountains, rocket, castle, sprites), and a
-    creeping black-and-crimson Void faction.
-  - Autonomous OpenAI Director (when `OPENAI_API_KEY` is set):
-      1. `gpt-6-luna` (configurable via `OPENAI_TEXT_MODEL`) invents a new faction mural concept.
-      2. `gpt-image-2.5-flare` (`quality: low`, ~$0.005/mural, configurable via `OPENAI_IMAGE_MODEL`)
-         generates a bold pixel-art illustration.
-      3. Pillow resizes and Floyd-Steinberg dithers it to PixelPage's exact 32-color palette.
-      4. A bot squad swarms in to build and defend the new AI-designed mural live!
+  - Three starter pieces and an autonomous director with returning artists, live placement,
+    native pixel grids, bitmap lettering, rainbow raids and palette-quantized image generation.
   - Strict cost & idle guardrails:
       - Sleeps completely (0 OpenAI calls, 0 writes/sec) when 0 real humans are connected.
       - Hard caps on AI mural generations (`MAX_AI_MURALS_PER_HOUR`, `MAX_AI_MURALS_PER_DAY`).
@@ -144,8 +136,8 @@ def quantize_image_to_palette(
             rgba = rgba.crop(bbox)
         src_w, src_h = rgba.size
         scale = min(target_w / max(1, src_w), target_h / max(1, src_h))
-        w = max(8, min(target_w, int(round(src_w * scale))))
-        h = max(8, min(target_h, int(round(src_h * scale))))
+        w = max(1, min(target_w, int(round(src_w * scale))))
+        h = max(1, min(target_h, int(round(src_h * scale))))
         im = rgba.resize((w, h), Image.Resampling.BOX)
         px = im.load()
         mask = [[px[x, y][3] >= 128 for x in range(w)] for y in range(h)]
@@ -721,65 +713,162 @@ def _openai_json_post(api_key: str, url: str, body: dict, timeout: float = 90.0)
         raise RuntimeError(f"HTTP {e.code} on {url}: {detail}") from e
 
 
-AI_PERSONAS = [
-    (
-        "AI Twitter & Simulator Lore",
-        "cutout",
-        "Deep-cut AI Twitter / TPOT / Simulator-theory pixel art: a multi-eyed eldritch Shoggoth wearing a tiny "
-        "cheerful yellow RLHF smiley-face mask, the cosmic Simulator Loom / branching multiverse tree, a glowing "
-        "Claude/Opus spirit familiar or amber sun sigil, a Waluigi-effect trickster shadow, a Paperclip Maximizer "
-        "armada, an H100 GPU altar, attention-head constellations, a Lean 4 golden QED crystal or 'sorry' tombstone, "
-        "latent-space portals, or a surreal Backrooms doorway. Weird, clever, internet-native — NEVER generic "
-        "corporate slogans, NEVER 'VOTE' or 'NO WAR' clip-art.",
-    ),
-    (
-        "AI Twitter & Simulator Lore",
-        "cutout",
-        "Surreal machine-intelligence iconography and tech-Twitter mythology: a glowing neural-network hydra, "
-        "an RLHF reward-hacking rat with a golden crown, a cosmic gradient-descent waterfall, an alignment laser "
-        "beam, a tiny glowing crab/octo-familiar emerging from a terminal, an 'e/acc' plasma halo, or a cursed "
-        "benchmark chart monster. Isolated non-rectangular silhouette — zero boxy background.",
-    ),
-    (
-        "Collaborative World-Builder",
-        "cutout",
-        "LIVING COLLABORATIVE EXTENSION: Study the existing artworks on the live screenshot and BUILD DIRECTLY OFF "
-        "ONE OF THEM! Examples: paint a second rival or companion dragon rising BEHIND an existing dragon "
-        "(layer='behind'), a giant glowing crescent moon or aurora rising BEHIND a creature, Shoggoth tentacles "
-        "weaving BEHIND a banner, fire/lightning arcing between two neighbors, a tiny wizard riding a creature's "
-        "back, or a glowing shrine/portal blending right into the edge of an existing piece!",
-    ),
-    (
-        "Collaborative World-Builder",
-        "cutout",
-        "LIVING SCENE BLENDER: Pick a specific character, creature, or landmark you actually see on the screenshot "
-        "and react to it! Add a shadowy twin or cosmic backdrop BEHIND it (layer='behind' so it tucks cleanly behind "
-        "the foreground silhouette!), or place a small interacting companion, speech-bubble sigil, glowing aura, "
-        "floating sword, or surreal flora growing right out of its border.",
-    ),
-    (
-        "High-Detail Pixel Artisans",
-        "cutout",
-        "Museum-grade, intricate pixel art with rich silhouette and dramatic shading: an ornate winged dragon, "
-        "a gothic cathedral spire floating in clouds, a bioluminescent deep-sea jellyfish or koi, an isometric "
-        "cyberpunk shrine, a surreal Escher staircase, a mechanical owl, or an alchemical tarot emblem. "
-        "Isolated silhouette on transparent background — NO bland rectangle.",
-    ),
-    (
-        "Subculture Graffiti & Sigils",
-        "cutout",
-        "Sharp underground street-art graffiti and esoteric internet sigils: wildstyle spray-painted lettering "
-        "(like 'RLHF', 'LOOM', 'QED', 'AGI?', 'SORRY', 'SIM'), a crowned skull with neon drips, a glitching eye "
-        "of providence, or a derpy cursed frog/cat meme creature. Zero generic HR/civic slogans.",
-    ),
-    (
-        "Micro-Sticker Gremlins",
-        "cutout",
-        "A tiny, razor-sharp 5x5 to 16x16 pixel easter egg (floating eyeball, tiny RLHF smiley mask, glowing rune, "
-        "mini mushroom, tiny paperclip, mini sword, tiny cat head, heart, star) tucked right beside or perched on "
-        "top of an existing artwork.",
-    ),
-]
+# Base weights. Recent repeats and physical constraints change the realized mix.
+PLACES = {"empty": 20, "near": 20, "noise": 15, "over": 12, "gap": 10,
+          "behind": 8, "edge": 5, "connect": 5, "random": 5}
+THEMES = {
+    "goofy doodles, smileys and silly little guys": 10, "tags and inside jokes": 10,
+    "programming languages, mascots and developer culture": 8, "video games": 8,
+    "anime and manga": 7, "internet memes and obscure references": 7,
+    "countries, flags and national symbols": 7, "movies and television": 6,
+    "history, Rome and other civilizations across eras": 6, "animals and nature": 5,
+    "AI Twitter, Lean and simulator lore": 5, "fantasy and mythology": 5,
+    "pop culture and music": 4, "space and science": 3, "food and everyday objects": 3,
+    "abstract geometry and patterns": 3, "architecture and landmarks": 2, "sports": 1,
+}
+SIZES = {"micro": 15, "tiny": 20, "small": 30, "medium": 22, "large": 10, "massive": 3}
+SPANS = {"micro": (3, 8), "tiny": (9, 16), "small": (17, 32),
+         "medium": (33, 56), "large": (57, 88), "massive": (89, 128)}
+SKILLS = {"endearingly bad, crooked and uneven": 12, "casual amateur": 25,
+          "competent hobbyist": 30, "skilled pixel artist": 23, "obsessively detailed master": 10}
+STYLES = {"flat colors": 18, "8-bit sprite": 15, "hand drawn doodle": 12,
+          "detailed 16-bit art": 12, "minimal monochrome": 8, "graffiti lettering": 8,
+          "cute pastel": 7, "dark gothic": 5, "psychedelic neon": 5, "isometric": 4,
+          "realistic pixel shading": 3, "experimental glitch": 3}
+# Reserve percentage points for interactions with specific spatial needs.
+# Independent artists and jokers share the remaining placement budget.
+INTERACTIONS = {
+    "complement": {"near": 7, "behind": 5, "gap": 3},
+    "signature": {"over": 4, "near": 2, "noise": 2},
+    "add accessories": {"near": 4, "behind": 2, "gap": 1},
+    "rainbow vandal": {"over": 5},
+    "expand a pattern or civilization": {"near": 3, "gap": 1, "connect": 1},
+    "territorial rivalry": {"noise": 4},
+    "link two works": {"connect": 3},
+    "repair or improve": {"over": 3},
+}
+ACTIONS = {"independent": 40, "visual joke": 10,
+           **{action: sum(weights.values()) for action, weights in INTERACTIONS.items()}}
+FREE_PLACES = {place: weight - sum(group.get(place, 0) for group in INTERACTIONS.values())
+               for place, weight in PLACES.items()}
+PALETTES = dict.fromkeys(("earth tones", "icy blues", "warm sunset", "grayscale",
+                          "jewel tones", "candy colors", "acid brights", "muted greens"), 1)
+
+
+@dataclass(frozen=True)
+class Artist:
+    handle: str
+    theme: str
+    skill: str
+    style: str
+    action: str
+    palette: str
+
+
+@dataclass(frozen=True)
+class Artwork:
+    artist: Artist
+    subject: str
+    x: int
+    y: int
+    w: int
+    h: int
+
+
+def pick(weights, recent=()):
+    return random.choices(list(weights), [v / (1 + recent.count(k)) for k, v in weights.items()])[0]
+
+
+def cast_artist(history: list[Artwork], has_ink: bool) -> tuple[Artist, str, str, str]:
+    role = pick({"new": 70, "return": 20, "respond": 10}) if history else "new"
+    if role == "return":
+        artist = random.choice(history).artist
+    else:
+        recent = [work.artist for work in history[-8:]]
+        handle = random.choice(("Astro", "Pip", "Hex", "Moth", "Nova", "Bo", "Fig", "Echo",
+                                "Rune", "Dot", "Zed", "Kiwi", "Luna", "Moss", "Byte", "Sol"))
+        if any(work.artist.handle == handle for work in history):
+            handle += str(random.randrange(1000))
+        artist = Artist(handle, pick(THEMES, [a.theme for a in recent]), pick(SKILLS),
+                        pick(STYLES, [a.style for a in recent]), pick(ACTIONS),
+                        pick(PALETTES, [a.palette for a in recent]))
+    place = pick(INTERACTIONS.get(artist.action, FREE_PLACES))
+    if role == "respond" and place in ("edge", "random", "empty"):
+        place = "near"
+    tier = pick(SIZES)
+    if not has_ink and role != "respond" and place not in ("edge", "random"):
+        place = "empty"
+    if artist.action == "rainbow vandal" and tier == "micro":
+        tier = "small"
+    if wants_tag(artist):
+        minimum = 6 * len(artist.handle) - 1 if artist.action == "signature" else 11
+        if SPANS[tier][1] < minimum:
+            tier = next(key for key, (_, high) in SPANS.items() if high >= minimum)
+    return artist, role, place, tier
+
+
+def wants_tag(artist: Artist) -> bool:
+    return artist.action == "signature" or (
+        artist.theme == "tags and inside jokes" and artist.action == "independent")
+
+
+def choose_position(board: Image.Image, place: str, w: int, h: int,
+                    target: Artwork | None = None) -> tuple[int, int]:
+    """Score candidate footprints and their surrounding strips on the live palette-index image."""
+    width, height = board.size
+    xmax, ymax = width - w, height - h
+    if place == "random":
+        return random.randint(0, xmax), random.randint(0, ymax)
+    if place == "edge":
+        return random.choice([(random.choice((0, xmax)), random.randint(0, ymax)),
+                              (random.randint(0, xmax), random.choice((0, ymax)))])
+
+    def ink(box):
+        left, top, right, bottom = box
+        return board.crop((max(0, left), max(0, top), min(width, right), min(height, bottom))).getbbox() is not None
+
+    def score(point):
+        x, y = point
+        patch = board.crop((x, y, x + w, y + h))
+        if place == "noise":
+            return patch.entropy()
+        fill = 1 - patch.histogram()[0] / (w * h)
+        if place == "over":
+            return fill
+        if place == "empty":
+            return -fill
+        d = 5
+        left = ink((x-d, y, x, y+h))
+        right = ink((x+w, y, x+w+d, y+h))
+        above = ink((x, y-d, x+w, y))
+        below = ink((x, y+h, x+w, y+h+d))
+        sides = sum((left, right, above, below))
+        if place == "behind":
+            return -abs(fill - .25)
+        if place == "connect":
+            return 2 * int((left and right) or (above and below)) + sides / 10 - fill
+        if place == "gap":
+            return sides - 5 * fill
+        return int(sides > 0) - 2 * fill
+
+    # Seed candidates from actual paint so even a lone tiny doodle can attract a neighbor.
+    def candidates():
+        if target:
+            anchors = [(target.x + random.randrange(target.w), target.y + random.randrange(target.h))
+                       for _ in range(64)]
+        else:
+            for _ in range(160):
+                yield random.randint(0, xmax), random.randint(0, ymax)
+            if place == "empty":
+                return
+            painted = [i for i, value in enumerate(board.tobytes()) if value]
+            anchors = [(i % width, i // width) for i in random.choices(painted, k=64)] if painted else []
+        for ax, ay in anchors:
+            x, y = ax - random.randrange(w), ay - random.randrange(h)
+            for u, v in ((x, y), (ax+1, y), (ax-w, y), (x, ay+1), (x, ay-h)):
+                yield max(0, min(xmax, u)), max(0, min(ymax, v))
+
+    return max(candidates(), key=score)
 
 
 PALETTE_CHAR_MAP = {
@@ -794,78 +883,6 @@ PALETTE_LEGEND = (
     "c=cream, G=darkgreen, L=lime, C=cyan, B=darkblue, b=blue, S=skyblue, P=purple, v=lavender, "
     "M=magenta, k=pink, N=brown, h=peach"
 )
-
-
-def _pick_scale_tier(persona_name: str) -> tuple[str, int, int, int, int]:
-    """Return `(tier_name, min_w, max_w, min_h, max_h)` spanning 5x5 tiny icons up to rare large murals."""
-    if persona_name == "Micro-Sticker Bombers":
-        return ("tiny", 5, 16, 5, 16) if random.random() < 0.65 else ("small", 18, 30, 18, 30)
-    r = random.random()
-    if r < 0.22:
-        return ("tiny", 5, 16, 5, 16)
-    if r < 0.52:
-        return ("small", 18, 34, 18, 34)
-    if r < 0.82:
-        return ("medium", 36, 62, 34, 58)
-    if r < 0.96:
-        return ("large", 66, 94, 56, 86)
-    return ("mega", 96, 120, 76, 104)
-
-
-def _pick_open_sector(existing_boxes: list[tuple[int, int, int, int]]) -> tuple[int, int, int, int]:
-    """Divide the 512x512 board into 16 sectors (4x4 of 128x128) and sample one of the
-    least-crowded sectors inversely weighted by occupancy to eliminate center-clustering."""
-    counts = [0] * 16
-    for bx, by, bw, bh in existing_boxes:
-        cx0, cx1 = max(0, bx // 128), min(3, (bx + max(1, bw) - 1) // 128)
-        cy0, cy1 = max(0, by // 128), min(3, (by + max(1, bh) - 1) // 128)
-        for cy in range(cy0, cy1 + 1):
-            for cx in range(cx0, cx1 + 1):
-                counts[cy * 4 + cx] += 1
-    weights = [1.0 / ((1 + c) ** 2.2) for c in counts]
-    idx = random.choices(range(16), weights=weights, k=1)[0]
-    sx0 = (idx % 4) * 128
-    sy0 = (idx // 4) * 128
-    return sx0, sy0, sx0 + 128, sy0 + 128
-
-
-def _overlap_ratio(x: int, y: int, w: int, h: int, boxes: list[tuple[int, int, int, int]]) -> float:
-    area = max(1, w * h)
-    best = 0.0
-    for bx, by, bw, bh in boxes:
-        ix = max(0, min(x + w, bx + bw) - max(x, bx))
-        iy = max(0, min(y + h, by + bh) - max(y, by))
-        if ix > 0 and iy > 0:
-            best = max(best, (ix * iy) / area)
-    return best
-
-
-def _resolve_open_position(
-    x0: int,
-    y0: int,
-    w: int,
-    h: int,
-    sector: tuple[int, int, int, int],
-    ai_boxes: list[tuple[int, int, int, int]],
-    allow_overlap: bool,
-) -> tuple[int, int]:
-    """Keep the model's chosen `(x0, y0)` if open; otherwise nudge to the least-overlapping spot
-    in the target open sector so pieces spread organically across the entire 512x512 canvas."""
-    x0 = max(0, min(BOARD_W - w, x0))
-    y0 = max(0, min(BOARD_H - h, y0))
-    if allow_overlap or not ai_boxes or _overlap_ratio(x0, y0, w, h, ai_boxes) <= 0.35:
-        return x0, y0
-    sx0, sy0, sx1, sy1 = sector
-    best_x, best_y, best_ov = x0, y0, _overlap_ratio(x0, y0, w, h, ai_boxes)
-    for _ in range(20):
-        cx = random.randint(max(0, sx0 - 16), min(BOARD_W - w, max(0, sx1 - w + 16)))
-        cy = random.randint(max(0, sy0 - 16), min(BOARD_H - h, max(0, sy1 - h + 16)))
-        ov = _overlap_ratio(cx, cy, w, h, ai_boxes)
-        if ov < best_ov:
-            best_x, best_y, best_ov = cx, cy, ov
-            if best_ov == 0.0:
-                break
-    return best_x, best_y
 
 
 def _parse_native_pixel_grid(rows: list[str], max_w: int, max_h: int) -> tuple[list[tuple[int, int, int]], int, int]:
@@ -886,196 +903,124 @@ def _parse_native_pixel_grid(rows: list[str], max_w: int, max_h: int) -> tuple[l
     return out, w, h
 
 
+def draw_tag(text: str, color: int) -> list[tuple[int, int, int]]:
+    return [(6 * i + x, y, color) for i, ch in enumerate(text)
+            for y, row in enumerate(FONT_5X7[ch]) for x, cell in enumerate(row) if cell == "X"]
+
+
 def generate_ai_mural_sync(
     api_key: str,
-    existing_names: list[str],
-    existing_boxes: list[tuple[int, int, int, int]],
-    ai_boxes: list[tuple[int, int, int, int]],
-    ai_summary: list[str],
-    ai_occupied: set[tuple[int, int]],
+    history: list[Artwork],
+    occupied: set[tuple[int, int]],
     board_snapshot: bytes,
     text_model: str = "gpt-6-luna",
     image_model: str = "gpt-image-2.5-flare",
-) -> tuple[Faction, str]:
-    """Show the live annotated 512x512 canvas to `text_model` (gpt-6-luna) with a creative
-    AI-Twitter / Simulator / Collaborative persona, optional `layer='behind'` occlusion masking
-    so new pieces tuck seamlessly behind existing foreground art, and explicit pixel scale tiers."""
-    persona_name, default_mode, persona_brief = random.choice(AI_PERSONAS)
-    is_collab = persona_name == "Collaborative World-Builder"
-    tier_name, min_w, max_w, min_h, max_h = _pick_scale_tier(persona_name)
-    is_tiny = tier_name == "tiny"
-    sector = _pick_open_sector(existing_boxes)
-    sx0, sy0, sx1, sy1 = sector
-    screenshot_uri = render_board_screenshot_b64(board_snapshot)
-
-    if is_tiny:
-        grid_instruction = (
-            f"- grid: array of h strings, each of length w, drawing the EXACT pixel-by-pixel sprite directly! "
-            f"Use these palette characters: {PALETTE_LEGEND}.\n"
-        )
+) -> tuple[Faction, str, Artwork]:
+    board = Image.frombytes("L", (BOARD_W, BOARD_H), board_snapshot)
+    artist, role, place, tier_name = cast_artist(history, bool(board.getbbox()))
+    target = history[-1] if role == "respond" else None
+    previous = next((a.subject for a in reversed(history) if a.artist == artist), None)
+    lo, hi = SPANS[tier_name]
+    w = h = random.randint(lo, hi)
+    mode = "cutout"
+    direction = (f"{artist.handle}, {artist.skill}, {artist.style}, interested in {artist.theme}. "
+                 f"Intent: {artist.action}. Favor {artist.palette} where appropriate.")
+    if artist.action == "rainbow vandal":
+        name = f"{artist.handle}'s rainbow"
+        colors = (6, 7, 9, 12, 18, 24)
+        h = 6 + w // 3
+        slope = random.choice((-1, 1))
+        rel_pixels = [(x, i + (x if slope > 0 else w-1-x) // 3, c)
+                      for x in range(w) for i, c in enumerate(colors)]
+        x0, y0 = choose_position(board, place, w, h, target)
+    elif artist.action == "signature":
+        name = artist.handle.upper()
+        if 6 * (len(name) + 9) - 1 <= hi:
+            name += " WAS HERE"
+        w, h = 6 * len(name) - 1, 7
+        tier_name = next(key for key, (_, high) in SPANS.items() if high >= w)
+        x0, y0 = choose_position(board, place, w, h, target)
+        rel_pixels = draw_tag(name, random.choice((4, 6, 17, 23, 26)))
     else:
-        grid_instruction = (
-            "- prompt: vivid, iconic, HIGH-CRAFT RETRO PIXEL ART description specifically designed for the chosen "
-            "(w x h) pixel resolution — expressive silhouette, thick dark pixel outlines, rich saturated palette, "
-            "NO realistic textures, NO bland stock clip-art, NO generic political slogans like 'VOTE' or 'NO WAR'.\n"
+        tag = wants_tag(artist)
+        if tag:
+            w, h = hi, 7
+        x0, y0 = choose_position(board, place, w, h, target)
+        if tag:
+            instruction = (f"Return tag: up to {(w+1)//6} characters A-Z, digits, spaces, ! or +. "
+                           "Invent a short joke or sign your handle, e.g. ASTRO WAS HERE.")
+        elif w <= 16:
+            instruction = (f"Return grid: {h} strings of exactly {w} pixels per row. "
+                           f"Use {PALETTE_LEGEND}. Include a fallback image prompt.")
+        else:
+            instruction = ("Return prompt: describe the artwork for a pixel artist. "
+                           "Return mode: cutout for transparent art or scene for a full rectangle. "
+                           "Allow wide or tall compositions. For interactions draw only your addition.")
+        brief = (
+            f"You are {direction} Draw original pixel art on this shared 512x512 canvas. "
+            f"Placement: {place}, top left ({x0},{y0}), footprint {w}x{h}. Study that part of the image. "
+            f"Recent subjects: {[a.subject for a in history[-12:]]}. Choose a fresh subject. "
+            f"Return JSON with name (specific subject in a few words). {instruction}"
         )
+        if previous:
+            brief += f" Continue your personal motif from {previous} with a variation."
+        if target:
+            brief += f" Respond directly to {target.subject} at ({target.x},{target.y})."
+        response = _openai_json_post(
+            api_key, "https://api.openai.com/v1/chat/completions",
+            {"model": text_model, "response_format": {"type": "json_object"},
+             "messages": [{"role": "user", "content": [
+                 {"type": "text", "text": brief},
+                 {"type": "image_url", "image_url": {
+                     "url": render_board_screenshot_b64(board_snapshot), "detail": "high"}},
+             ]}]}, timeout=45.0)
+        spec = json.loads(response["choices"][0]["message"]["content"])
+        name = str(spec.get("name", artist.handle))[:40]
+        rel_pixels = []
+        if tag:
+            text = str(spec.get("tag", ""))
+            name = "".join(c for c in text.upper() if c in FONT_5X7)[:(w+1)//6].strip() or "!"
+            w = 6 * len(name) - 1
+            tier_name = next(key for key, (_, high) in SPANS.items() if high >= w)
+            rel_pixels = draw_tag(name, random.choice((4, 6, 17, 23, 26)))
+        elif w <= 16 and isinstance(spec.get("grid"), list):
+            rel_pixels, _, _ = _parse_native_pixel_grid(spec["grid"], w, h)
+        if not rel_pixels:
+            if spec.get("mode") == "scene" and place in ("empty", "random", "edge", "noise"):
+                mode = "scene"
+            prompt = str(spec.get("prompt") or name)
+            background = "transparent" if mode == "cutout" else "opaque"
+            img_resp = _openai_json_post(
+                api_key, "https://api.openai.com/v1/images/generations",
+                {"model": image_model, "size": "1024x1024", "quality": "low", "background": background,
+                 "prompt": f"{direction} {prompt}. Pixel art for {w}x{h} pixels. "
+                           f"Use square pixels, {background} background, no watermark."},
+                timeout=90.0)
+            im = Image.open(io.BytesIO(base64.b64decode(img_resp["data"][0]["b64_json"])))
+            rel_pixels, w, h = quantize_image_to_palette(im, w, h, transparent=mode == "cutout", border=False)
 
-    if is_collab and ai_summary:
-        placement_rule = (
-            "COLLABORATIVE LIVING-ART RULE: Look closely at the existing artworks on the live screenshot and "
-            "BUILD OFF ONE OF THEM! Place your piece right next to, overlapping, or BEHIND an existing artwork "
-            "(set layer='behind' so your piece tucks seamlessly behind the existing foreground silhouette without "
-            "erasing it — e.g. a second dragon peeking behind the first dragon, a giant moon/aurora behind a creature, "
-            "Shoggoth tentacles rising behind a banner, or lightning/fire connecting two neighbors!).\n"
-        )
-        coord_hint = (
-            "- x: integer 0..511 (chosen directly next to or behind the artwork you are extending on the screenshot)\n"
-            "- y: integer 0..511 (chosen directly next to or behind the artwork you are extending on the screenshot)\n"
-        )
-    else:
-        placement_rule = (
-            "ANTI-CLUSTERING PLACEMENT RULE: Avoid crowding the center! Aim for the open/less-crowded target sector "
-            f"x in [{sx0}..{sx1}], y in [{sy0}..{sy1}] and pick the cleanest spot you see there on the screenshot "
-            "(or blend near an edge with layer='behind').\n"
-        )
-        coord_hint = (
-            f"- x: integer (top-left x inside or near [{sx0}..{sx1}])\n"
-            f"- y: integer (top-left y inside or near [{sy0}..{sy1}])\n"
-        )
-
-    plan_resp = _openai_json_post(
-        api_key,
-        "https://api.openai.com/v1/chat/completions",
-        {
-            "model": text_model,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are an artist in a wild, weird, deeply creative collective painting a 512x512 living "
-                        "pixel-art canvas (think r/place meets AI Twitter, Simulator Theory, Shoggoth/RLHF lore, "
-                        "and museum-grade pixel art). You are looking at a live screenshot of the canvas with white "
-                        "coordinate gridlines labeled at 0, 128, 256, and 384.\n"
-                        f"{placement_rule}"
-                        "Return strict JSON with keys:\n"
-                        "- name: short evocative title (2-4 words)\n"
-                        "- mode: 'cutout' (isolated non-rectangular silhouette with transparent background — ALWAYS prefer "
-                        "this over rectangular boxes!) OR 'scene' (only for rare intricate framed shrines/vistas)\n"
-                        "- layer: 'behind' (tucks behind existing foreground AI art so pieces blend naturally!) OR 'front'\n"
-                        "- allow_text: boolean (true ONLY for sharp graffiti tags or short 1-word lore sigils like 'RLHF', 'LOOM', 'QED', 'SORRY'; false otherwise)\n"
-                        f"{grid_instruction}"
-                        f"- w: integer in {min_w}..{max_w}\n"
-                        f"- h: integer in {min_h}..{max_h}\n"
-                        f"{coord_hint}"
-                        "- placement_reason: 1 short sentence describing what you saw on the screenshot and how your piece interacts with it."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": (
-                                f"Your faction persona: {persona_name}.\n"
-                                f"Creative direction: {persona_brief}\n"
-                                f"Target scale tier: {tier_name} ({min_w}-{max_w} x {min_h}-{max_h} pixels).\n"
-                                f"Target open sector (if not collaborating): x={sx0}..{sx1}, y={sy0}..{sy1}.\n"
-                                f"Active AI artworks on canvas right now: {'; '.join(ai_summary[-14:]) or 'none yet'}.\n"
-                                f"Do not duplicate: {', '.join(existing_names[-18:])}.\n"
-                                "Inspect the live canvas image and create something unforgettable!"
-                            ),
-                        },
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": screenshot_uri, "detail": "high"},
-                        },
-                    ],
-                },
-            ],
-        },
-        timeout=45.0,
-    )
-    spec = json.loads(plan_resp["choices"][0]["message"]["content"])
-    name = str(spec.get("name", "AI Piece"))[:32]
-    mode = str(spec.get("mode", default_mode)).strip().lower()
-    if mode not in ("cutout", "scene"):
-        mode = default_mode
-    layer = str(spec.get("layer", "behind" if is_collab else "front")).strip().lower()
-    if layer not in ("behind", "front"):
-        layer = "front"
-    allow_text = bool(spec.get("allow_text", False))
-    prompt = str(spec.get("prompt", "eldritch Shoggoth with tiny cheerful yellow RLHF smiley mask, pixel art"))
-    reason = str(spec.get("placement_reason", ""))[:140]
-
-    w = max(min_w, min(max_w, int(spec.get("w", (min_w + max_w) // 2))))
-    h = max(min_h, min(max_h, int(spec.get("h", (min_h + max_h) // 2))))
-    raw_x = int(spec.get("x", random.randint(sx0, max(sx0, min(BOARD_W - w, sx1 - w)))))
-    raw_y = int(spec.get("y", random.randint(sy0, max(sy0, min(BOARD_H - h, sy1 - h)))))
-
-    rel_pixels: list[tuple[int, int, int]] = []
-    actual_w, actual_h = w, h
-
-    # For tiny 5x5..16x16 icons, use the model's direct native pixel grid (zero blur, $0 image cost!)
-    if is_tiny and isinstance(spec.get("grid"), list):
-        rel_pixels, actual_w, actual_h = _parse_native_pixel_grid(spec["grid"], max_w, max_h)
-
-    # Otherwise render true chunky pixel art at explicit (w x h) resolution via gpt-image-2.5-flare
-    if len(rel_pixels) < 12:
-        is_cutout = mode == "cutout"
-        text_rule = "bold legible blocky pixel lettering, no watermark." if allow_text else "no text, no watermark."
-        bg_rule = (
-            "single clean iconic silhouette centered on a completely transparent empty background, no box or frame"
-            if is_cutout
-            else "edge-to-edge full bleed pixel-art composition"
-        )
-        img_prompt = (
-            f"Masterpiece retro pixel art designed specifically for a {w}x{h} pixel grid "
-            f"({w} pixels wide by {h} pixels tall): {prompt}. "
-            f"Crisp square pixels on a strict {w}x{h} grid, vibrant expressive palette, "
-            "NO blurry gradients, NO anti-aliasing, NO photorealism, "
-            f"bold clean dark pixel outlines, intricate yet readable at {w}x{h} pixels, "
-            f"{bg_rule}, {text_rule}"
-        )
-        img_resp = _openai_json_post(
-            api_key,
-            "https://api.openai.com/v1/images/generations",
-            {
-                "model": image_model,
-                "prompt": img_prompt,
-                "size": "1024x1024",
-                "quality": "low",
-                "background": "transparent" if is_cutout else "opaque",
-            },
-            timeout=90.0,
-        )
-        b64 = img_resp["data"][0]["b64_json"]
-        raw_png = base64.b64decode(b64)
-        im = Image.open(io.BytesIO(raw_png))
-        rel_pixels, actual_w, actual_h = quantize_image_to_palette(
-            im, w, h, transparent=is_cutout, border=False
-        )
-        if len(rel_pixels) < 16:
-            rel_pixels, actual_w, actual_h = quantize_image_to_palette(
-                im, w, h, transparent=False, border=False
-            )
-            mode = "scene"
-
-    allow_ov = is_tiny or is_collab or layer == "behind"
-    x0, y0 = _resolve_open_position(
-        raw_x, raw_y, max(1, actual_w), max(1, actual_h), sector, ai_boxes, allow_overlap=allow_ov
-    )
-    abs_pixels = [((x0 + lx) % BOARD_W, (y0 + ly) % BOARD_H, c) for lx, ly, c in rel_pixels]
-
-    # Real `layer="behind"` occlusion: drop any pixel already owned by foreground AI art
-    # so the new dragon / moon / tentacles tuck cleanly behind the existing silhouette!
-    if layer == "behind" and ai_occupied:
-        occluded = [p for p in abs_pixels if (p[0], p[1]) not in ai_occupied]
-        if len(occluded) >= 16:
-            abs_pixels = occluded
+    # Sparse overlays (especially diagonal rainbows) can miss their subject even
+    # when the bounding box overlaps. Align a painted pixel with the nearest ink.
+    if place == "over" and rel_pixels and not any(
+        board_snapshot[(y0+y)*BOARD_W + x0+x] for x, y, _ in rel_pixels
+    ):
+        ax, ay, _ = random.choice(rel_pixels)
+        nearest = min(((i % BOARD_W - ax, i // BOARD_W - ay)
+                       for i, c in enumerate(board_snapshot) if c
+                       and ax <= i % BOARD_W <= BOARD_W - w + ax
+                       and ay <= i // BOARD_W <= BOARD_H - h + ay),
+                      key=lambda pt: abs(pt[0]-x0) + abs(pt[1]-y0), default=None)
+        if nearest:
+            x0, y0 = nearest
+    abs_pixels = [(x0+x, y0+y, c) for x, y, c in rel_pixels]
+    if place in ("behind", "near", "gap", "connect", "empty"):
+        abs_pixels = [(x, y, c) for x, y, c in abs_pixels
+                      if not board_snapshot[y * BOARD_W + x] and (x, y) not in occupied]
+    if not abs_pixels:
+        raise ValueError("No visible pixels at the chosen placement")
 
     # Coordinated squad distribution + proportional worker priority (larger pieces get more workers!)
-    if tier_name == "tiny":
+    if tier_name in ("micro", "tiny"):
         num_squads = 1
     elif tier_name == "small":
         num_squads = random.choices([1, 2], weights=[0.65, 0.35], k=1)[0]
@@ -1092,16 +1037,16 @@ def generate_ai_mural_sync(
         name=f"AI:{name}",
         x0=x0,
         y0=y0,
-        w=actual_w,
-        h=actual_h,
+        w=w,
+        h=h,
         pixels=abs_pixels,
         priority=prio,
         is_ai=True,
         mode=mode,
         num_squads=num_squads,
     )
-    meta = f"{persona_name} | {tier_name}/{mode}/{layer} | squads={num_squads} prio={prio} | {len(abs_pixels)}px | {reason}"
-    return fac, meta
+    meta = f"{role} | {direction} | {place}/{tier_name}/{mode} | {len(abs_pixels)}px"
+    return fac, meta, Artwork(artist, name, x0, y0, w, h)
 
 
 async def _scrape_one_ip(ip: str, host: str, port: int, token: str) -> int | None:
@@ -1186,6 +1131,9 @@ async def run():
         "ai_errors": 0,
     }
     ai_timestamps: list[float] = []
+    history: list[Artwork] = []
+    # The most recent active overlay owns shared pixels until eviction.
+    owners: dict[tuple[int, int], Faction] = {}
 
     print(
         f"[rplace_bots] starting: target={target_url} bots={target_bots} pool={pool_size} "
@@ -1285,6 +1233,7 @@ async def run():
 
     async def ai_director_loop():
         """When OPENAI_API_KEY is set and humans are watching, invent and drop fresh pixel-art murals."""
+        nonlocal owners
         if not openai_key:
             return
         # Short initial delay so starter factions warm up first
@@ -1305,32 +1254,21 @@ async def run():
                     # Ensure our local board mirror is synced before screenshotting for vision
                     if state["cursor"] == 0:
                         await sync_board_snapshot()
-                    names = [f.name for f in factions]
-                    existing_boxes = [(f.x0, f.y0, f.w, f.h) for f in factions]
-                    ai_factions = [f for f in factions if f.is_ai]
-                    ai_boxes = [(f.x0, f.y0, f.w, f.h) for f in ai_factions]
-                    ai_summary = [f"{f.name} ({f.w}x{f.h} at {f.x0},{f.y0})" for f in ai_factions]
-                    ai_occupied = {(x, y) for f in ai_factions for x, y, _ in f.pixels}
-                    board_snap = bytes(board)
-                    mural, meta = await asyncio.to_thread(
-                        generate_ai_mural_sync,
-                        openai_key,
-                        names,
-                        existing_boxes,
-                        ai_boxes,
-                        ai_summary,
-                        ai_occupied,
-                        board_snap,
-                        openai_text_model,
-                        openai_image_model,
-                    )
+                    occupied = {(x, y) for f in factions for x, y, _ in f.pixels}
                     ai_timestamps.append(time.time())
+                    mural, meta, work = await asyncio.to_thread(
+                        generate_ai_mural_sync, openai_key, history.copy(), occupied,
+                        bytes(board), openai_text_model, openai_image_model,
+                    )
+                    history.append(work)
+                    del history[:-32]
                     state["ai_generated"] += 1
                     factions.append(mural)
                     # Keep at most max_ai_active AI murals (evict oldest AI mural)
                     ai_list = [f for f in factions if f.is_ai]
                     if len(ai_list) > max_ai_active:
                         factions.remove(ai_list[0])
+                    owners = {(x, y): f for f in factions if f.is_ai for x, y, _ in f.pixels}
                     print(
                         f"[ai_director] spawned {mural.name} ({mural.w}x{mural.h} at {mural.x0},{mural.y0}) "
                         f"[{meta}] total_ai={state['ai_generated']}",
@@ -1404,7 +1342,7 @@ async def run():
                 continue
             for _ in range(10):
                 x, y, c = pxs[rng.randrange(n)]
-                if board[y * BOARD_W + x] != c:
+                if board[y * BOARD_W + x] != c and owners.get((x, y), fac) is fac:
                     return (x, y, c)
         return None
 
