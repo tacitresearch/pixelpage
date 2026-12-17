@@ -14,7 +14,7 @@ and workers.
 - Nothing writes to the store outside an `App.Writes`.
 
 Commands (the top-level write transactions):
-- `PixelPage.placePixel`: commits by `PixelPage.placePixel_commits`
+- `PixelPage.placePixel`: commits by `PixelPage.placePixel_commits`, `PixelPage.placePixel_preserves_other_pixels`
 - `PixelPage.pruneCooldownsBefore`: commits by `PixelPage.pruneCooldownsBefore_commits`
 - `PixelPage.pruneEventsBefore`: commits by `PixelPage.pruneEventsBefore_commits`
 
@@ -88,6 +88,24 @@ Commands (the top-level write transactions):
                             db'.pixel_events.get r.event.id = some r.event)
           m db
   ```
+- `PixelPage.placePixel_preserves_other_pixels`: **Intra-chunk & cross-chunk neighbor preservation**: placing a pixel at `(x, y)` leaves every other pixel `(x', y') ≠ (x, y)` — including all 255 neighbors inside the same 16×16 chunk — completely unchanged.
+  ```lean
+  ∀ (cooldownMs : PixelPage.CooldownMs) (actorKey : String) (x y : PixelPage.Coord)
+    (color : PixelPage.ColorIdx) {m : Lanes.Moment} {db : PixelPage.PixelPageDb},
+    PixelPage.ValidBoard db →
+      (∀ (prev : PixelPage.PixelPageDb.cooldownsCodec.RowType),
+          db.cooldowns.get actorKey = some prev →
+            PixelPage.cooldownElapsed prev.last_placed_ms (Int64.ofNat m.now_ms) cooldownMs = true) →
+        Lanes.Db.DbM.wpTotal (PixelPage.placePixel cooldownMs actorKey x y color)
+          (fun x_1 db' ↦
+            ∀ (x' y' : PixelPage.Coord),
+              x' ≠ x ∨ y' ≠ y →
+                ((Option.map (fun x ↦ x.pixels) (db'.chunks.get (PixelPage.chunkIdOf x' y'))).getD
+                        PixelPage.emptyChunkBytes).data[PixelPage.localOffsetOf x' y']? =
+                  ((Option.map (fun x ↦ x.pixels) (db.chunks.get (PixelPage.chunkIdOf x' y'))).getD
+                        PixelPage.emptyChunkBytes).data[PixelPage.localOffsetOf x' y']?)
+          m db
+  ```
 - `PixelPage.placePixel_refused_during_cooldown`: **Strict cooldown enforcement**: if `actorKey` placed a pixel too recently (within `cooldownMs`), `placePixel` aborts with `.cooldown` and commits nothing.
   ```lean
   ∀ (cooldownMs : PixelPage.CooldownMs) (actorKey : String) (x y : PixelPage.Coord)
@@ -135,6 +153,17 @@ Commands (the top-level write transactions):
                   ch).data[y.val.toInt.toNat * PixelPage.boardWidth + x.val.toInt.toNat]? =
             ch.pixels.data[PixelPage.localOffsetOf x y]?
   ```
+- `PixelPage.materializeCanvas_of_unique_chunk`: **End-to-end canvas snapshot faithfulness**: for any `CanvasSnapshot` with unique `chunk_id`s containing `ch` for `(x, y)` (such as `loadCanvas` after `placePixel`), `materializeCanvas snap` returns `ch.pixels.data[localOffsetOf x y]?` at row-major index `y * 512 + x`.
+  ```lean
+  ∀ (snap : PixelPage.CanvasSnapshot) (ch : PixelPage.ChunkRow) (x y : PixelPage.Coord),
+    ch ∈ snap.chunks →
+      (∀ (c : PixelPage.ChunkRow), c ∈ snap.chunks → c.chunk_id = ch.chunk_id → c = ch) →
+        ch.chunk_id = PixelPage.chunkIdOf x y →
+          ch.pixels.size = PixelPage.chunkBytes →
+            (PixelPage.materializeCanvas
+                    snap).data[y.val.toInt.toNat * PixelPage.boardWidth + x.val.toInt.toNat]? =
+              ch.pixels.data[PixelPage.localOffsetOf x y]?
+  ```
 - `PixelPage.cooldownElapsed_clock_skew`: **Clock-skew safety**: if the wall clock steps backwards (`nowMs < lastMs`) while `cooldownMs > 0`, `cooldownElapsed` always returns `false` (never bypasses cooldown).
   ```lean
   ∀ {lastMs nowMs : Int64} {cooldownMs : PixelPage.CooldownMs},
@@ -171,6 +200,20 @@ Commands (the top-level write transactions):
           Lanes.Http.Router.decide (PixelPage.Web.router config proxy origin enableRateLimit) req =
               Lanes.Db.Workflow.Of.done (Lanes.Http.RouteResult.response Empty Empty resp) ∧
             resp.status = 405
+  ```
+- `PixelPage.Web.readSubRouter_ws_enforces_origin`: **Cross-Site WebSocket Hijacking (CSWSH) guard**: any browser WebSocket upgrade carrying an `Origin` header that does not match `origin` is rejected fail-closed (`checkWsOrigin = false`) by `readSubRouter`'s policy.
+  ```lean
+  ∀ (config : PixelPage.Config) (proxy : Lanes.Http.TrustedProxyConfig) (origin origHdr : String)
+    (req : Lanes.Http.Request) (auth : Option (Lanes.Http.AuthenticatedAs Unit)),
+    req.header? "origin" = some origHdr →
+      req.sameOrigin origin = false →
+        Lanes.Http.checkWsOrigin
+            ((PixelPage.Web.readSubRouter config proxy origin).auth Unit Unit Empty Empty Unit)
+            (((PixelPage.Web.readSubRouter config proxy origin).defaultPolicy Unit Unit Empty Empty
+                  Unit).getD
+              { })
+            req auth =
+          false
   ```
 
 ## 5. The propositions those statements name
