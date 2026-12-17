@@ -475,15 +475,13 @@ def make_rocket_mural(x0: int, y0: int, w: int = 56, h: int = 72) -> Faction:
 
 
 def build_starter_factions() -> list[Faction]:
-    """Minimal Lean/Lanes center emblem — no bland procedural rectangles, so autonomous AI
-    artworks, collaborative extensions, and living scenes own the entire 512x512 canvas."""
-    factions: list[Faction] = [
+    """Only the three hardcoded center pieces (LEAN 4, LANES, rainbow ribbon);
+    everything else on the 512x512 canvas is pure autonomous AI art."""
+    return [
         make_flag("Pride-Ribbon", 0, 244, 512, 16, [6, 7, 9, 12, 18, 23], False, "", priority=2),
         make_banner("LEAN 4", "LEAN 4", 190, 212, bg=17, fg=0, scale=3, priority=14),
         make_banner("LANES", "LANES", 206, 254, bg=4, fg=19, scale=2, priority=12),
-        make_banner("QED", "QED!", 326, 216, bg=11, fg=9, scale=2, priority=10),
     ]
-    return factions
 
 
 def resolve_replica_ips(host: str, port: int) -> list[str]:
@@ -1165,8 +1163,6 @@ async def run():
     pool = KeepAlivePool(host, port, pool_size)
     board = bytearray(BOARD_W * BOARD_H)
     factions: list[Faction] = build_starter_factions()
-    void = VoidInvasion(num_fronts=1)
-    raids = TurfWarRaids(num_raids=1)
 
     stop_ev = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -1374,9 +1370,6 @@ async def run():
                         if state["active_bots"] > 0:
                             state["active_bots"] = 0
                             await pool.close_all()
-            if state["active_bots"] > 0:
-                void.maybe_cycle()
-                raids.maybe_cycle()
             now = time.monotonic()
             if now - last_log >= 15.0:
                 last_log = now
@@ -1443,13 +1436,8 @@ async def run():
                 except asyncio.TimeoutError:
                     pass
                 continue
-            # ~4% subtle Void tendril, ~4% clean rainbow/stripe skirmish, ~92% living AI art & defense.
+            # 100% of bots build and defend the 3 core pieces (LEAN 4, LANES, rainbow) + pure AI art.
             target: tuple[int, int, int] | None = None
-            role = bot_id % 25
-            if role == 0 and void.active:
-                target = void.next_pixel()
-            elif role == 1:
-                target = raids.next_pixel(board)
             if target is None:
                 # Re-roll assignment if a fresh AI mural dropped (35% recruitment wave) or turns expired
                 if state["ai_generated"] != last_seen_ai:
