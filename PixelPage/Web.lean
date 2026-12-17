@@ -296,15 +296,17 @@ def readSubRouter (config : Config) (proxy : TrustedProxyConfig) (origin : Strin
         | .error _ =>
           return .reject (Http.Response.text "failed to open pixel stream" 500))
       (onMessage := fun _ _ _ => return .close 1003 "push-only pixel stream")
-      (watch := WsWatch.topicTotal
-        (subscribe := fun _ cursor => { topic := "canvas", initCursor := cursor })
-        (poll := fun _ _ cursor => do
-          let safeCursor := if cursor > 128 then cursor - 128 else 0
-          let rows ← eventsAfter safeCursor 1024
-          match rows.getLast? with
-          | none => return []
-          | some last => return [{ cursor := max cursor last.id, frames := [encodeEventBatch rows] }])
-        (advance := fun _ nextCursor => nextCursor))
+      (watch := WsWatch.changesTotal
+        (topic := fun _ _ => "canvas")
+        (onChanges := fun _ _ cs => do
+          match PixelPageDb.pixel_eventsRef.keysFromChanges cs with
+          | none => return none
+          | some [] => return some []
+          | some ids =>
+            let rows ← PixelPageDb.pixel_eventsRef.getManyChunked ids
+            if rows.isEmpty then return some []
+            else return some [encodeEventBatch rows])
+        (onLost := fun _ _ => [.text "{\"resync\":true}"]))
       (config := wsConfig),
     .static "assets" [stylesheet, appScript]
   ]
