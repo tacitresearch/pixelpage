@@ -222,4 +222,3 @@ Sections 4 and 5 print with the notation of Lean and Lanes only.
 - The HTTP wire format
 - The template macro
 - SQL compilation
-- Unproved runtime and PostgreSQL state-machine modules
