@@ -475,28 +475,14 @@ def make_rocket_mural(x0: int, y0: int, w: int = 56, h: int = 72) -> Faction:
 
 
 def build_starter_factions() -> list[Faction]:
-    """Organic r/place starter world — varied flags, landmarks, and Lean/Lanes banners
-    with low-to-medium priority so AI cutouts, graffiti, flags, and murals organically layer on top."""
-    factions: list[Faction] = []
-
-    # 1. A few wide, varied-size background flags (not a rigid grid of identical boxes)
-    factions.append(make_flag("Horizon-Flag-N", 0, 0, 220, 48, [6, 0, 17], False, "", priority=4))
-    factions.append(make_flag("Sun-Flag-NE", 260, 12, 180, 56, [18, 0, 18], False, "sun", priority=4))
-    factions.append(make_flag("Pride-Ribbon", 0, 240, 512, 24, [6, 7, 9, 12, 18, 23], False, "", priority=4))
-    factions.append(make_flag("Heart-Flag-SW", 18, 430, 150, 62, [6, 0, 6], True, "heart", priority=4))
-    factions.append(make_flag("Star-Flag-SE", 310, 446, 176, 52, [20, 21, 24, 26, 27], False, "star", priority=4))
-
-    # 2. A couple of corner landmarks
-    factions.append(make_skyline_mural(16, 62, 96, 64))
-    factions.append(make_sunset_mountain_mural(396, 78, 96, 64))
-    factions.append(make_rocket_mural(24, 336, 56, 72))
-
-    # 3. Core Lean/Lanes community banners
-    factions.append(make_banner("LEAN 4", "LEAN 4", 190, 212, bg=17, fg=0, scale=3, priority=16))
-    factions.append(make_banner("LANES", "LANES", 206, 254, bg=4, fg=19, scale=2, priority=14))
-    factions.append(make_banner("QED", "QED!", 326, 216, bg=11, fg=9, scale=2, priority=12))
-    factions.append(make_banner("PIXELPAGE", "PIXEL", 310, 332, bg=7, fg=0, scale=2, priority=12))
-
+    """Minimal Lean/Lanes center emblem — no bland procedural rectangles, so autonomous AI
+    artworks, collaborative extensions, and living scenes own the entire 512x512 canvas."""
+    factions: list[Faction] = [
+        make_flag("Pride-Ribbon", 0, 244, 512, 16, [6, 7, 9, 12, 18, 23], False, "", priority=2),
+        make_banner("LEAN 4", "LEAN 4", 190, 212, bg=17, fg=0, scale=3, priority=14),
+        make_banner("LANES", "LANES", 206, 254, bg=4, fg=19, scale=2, priority=12),
+        make_banner("QED", "QED!", 326, 216, bg=11, fg=9, scale=2, priority=10),
+    ]
     return factions
 
 
@@ -624,7 +610,7 @@ class VoidInvasion:
             "frontier": [(sx, sy)],
             "visited": {(sx, sy)},
             "started_at": now,
-            "limit": self.rng.randint(2500, 5000),
+            "limit": self.rng.randint(800, 1800),
             "palette": self.rng.choice([(4, 6, 5), (4, 23, 24), (4, 6, 26)]),
         }
 
@@ -670,7 +656,7 @@ class TurfWarRaids:
         self.raids: list[dict] = []
 
     def _spawn_raid(self, now: float) -> dict:
-        kind = self.rng.choice(["rainbow_road", "stripe_push", "glitch_wave"])
+        kind = self.rng.choice(["rainbow_road", "stripe_push"])
         x0 = self.rng.randint(0, BOARD_W - 1)
         y0 = self.rng.randint(0, BOARD_H - 1)
         if kind == "rainbow_road":
@@ -739,50 +725,61 @@ def _openai_json_post(api_key: str, url: str, body: dict, timeout: float = 90.0)
 
 AI_PERSONAS = [
     (
-        "Game & Anime Fandom",
+        "AI Twitter & Simulator Lore",
         "cutout",
-        "An iconic video-game or anime-inspired character, creature, boss, or item sprite "
-        "(e.g. electric mouse creature, pixel knight, cozy wizard, mech, dragon, retro arcade hero, magic sword). "
-        "Isolated character silhouette on a completely transparent background — NO rectangular box or background.",
+        "Deep-cut AI Twitter / TPOT / Simulator-theory pixel art: a multi-eyed eldritch Shoggoth wearing a tiny "
+        "cheerful yellow RLHF smiley-face mask, the cosmic Simulator Loom / branching multiverse tree, a glowing "
+        "Claude/Opus spirit familiar or amber sun sigil, a Waluigi-effect trickster shadow, a Paperclip Maximizer "
+        "armada, an H100 GPU altar, attention-head constellations, a Lean 4 golden QED crystal or 'sorry' tombstone, "
+        "latent-space portals, or a surreal Backrooms doorway. Weird, clever, internet-native — NEVER generic "
+        "corporate slogans, NEVER 'VOTE' or 'NO WAR' clip-art.",
     ),
     (
-        "Street Art & Graffiti Crew",
+        "AI Twitter & Simulator Lore",
         "cutout",
-        "Bold urban street-art graffiti: a wildstyle bubble-letter graffiti tag/throw-up, spray-painted stencil, "
-        "crowned skull, neon boombox, or rebellious mural piece with drips and vibrant outlines. "
-        "Isolated silhouette on a transparent background so it sprays organically over whatever is underneath.",
+        "Surreal machine-intelligence iconography and tech-Twitter mythology: a glowing neural-network hydra, "
+        "an RLHF reward-hacking rat with a golden crown, a cosmic gradient-descent waterfall, an alignment laser "
+        "beam, a tiny glowing crab/octo-familiar emerging from a terminal, an 'e/acc' plasma halo, or a cursed "
+        "benchmark chart monster. Isolated non-rectangular silhouette — zero boxy background.",
     ),
     (
-        "Flag & Banner Coalition",
-        "scene",
-        "A striking national flag, regional/historical flag, pride flag, pirate flag, or heraldic crest banner "
-        "with crisp stripes, emblems, or waving ribbon flair. Vary aspect ratio (wide flags or tall pennants).",
-    ),
-    (
-        "Civic & Political Statement Guild",
+        "Collaborative World-Builder",
         "cutout",
-        "A bold r/place-style political, civic, or cultural statement, protest sign, or activist emblem "
-        "(e.g. peace dove, raised fist, Earth/climate rescue, 'OPEN SOURCE', 'RIGHT TO REPAIR', 'SAVE THE BEES', "
-        "'FREE THE WEB', 'NO WAR', 'TAX ROBOTS', or witty grassroots satire). "
-        "Keep it punchy, iconic, and readable at pixel scale.",
+        "LIVING COLLABORATIVE EXTENSION: Study the existing artworks on the live screenshot and BUILD DIRECTLY OFF "
+        "ONE OF THEM! Examples: paint a second rival or companion dragon rising BEHIND an existing dragon "
+        "(layer='behind'), a giant glowing crescent moon or aurora rising BEHIND a creature, Shoggoth tentacles "
+        "weaving BEHIND a banner, fire/lightning arcing between two neighbors, a tiny wizard riding a creature's "
+        "back, or a glowing shrine/portal blending right into the edge of an existing piece!",
     ),
     (
-        "Internet Meme & Gremlin Collective",
+        "Collaborative World-Builder",
         "cutout",
-        "A hilarious, chaotic internet-culture creature, meme face, derpy frog, cat in sunglasses, ghost, "
-        "UFO abducting a cow, or tiny easter-egg character that interacts with or photobombs neighboring art on the canvas.",
+        "LIVING SCENE BLENDER: Pick a specific character, creature, or landmark you actually see on the screenshot "
+        "and react to it! Add a shadowy twin or cosmic backdrop BEHIND it (layer='behind' so it tucks cleanly behind "
+        "the foreground silhouette!), or place a small interacting companion, speech-bubble sigil, glowing aura, "
+        "floating sword, or surreal flora growing right out of its border.",
     ),
     (
-        "Classical & Surreal Art Society",
-        "scene",
-        "A pixel-art homage to a famous painting or surreal vista (Great Wave, Starry Night, cosmic whale, "
-        "cyberpunk ramen alley, floating castle, stained-glass rose window, volcanic island).",
-    ),
-    (
-        "Micro-Sticker Bombers",
+        "High-Detail Pixel Artisans",
         "cutout",
-        "A tiny, ultra-readable pixel sticker or icon (frog, mushroom, heart, tiny astronaut, crown, peace sign, "
-        "rubber duck, mini flag, smiley) designed to perch right on top of an existing flag or tuck into a gap.",
+        "Museum-grade, intricate pixel art with rich silhouette and dramatic shading: an ornate winged dragon, "
+        "a gothic cathedral spire floating in clouds, a bioluminescent deep-sea jellyfish or koi, an isometric "
+        "cyberpunk shrine, a surreal Escher staircase, a mechanical owl, or an alchemical tarot emblem. "
+        "Isolated silhouette on transparent background — NO bland rectangle.",
+    ),
+    (
+        "Subculture Graffiti & Sigils",
+        "cutout",
+        "Sharp underground street-art graffiti and esoteric internet sigils: wildstyle spray-painted lettering "
+        "(like 'RLHF', 'LOOM', 'QED', 'AGI?', 'SORRY', 'SIM'), a crowned skull with neon drips, a glitching eye "
+        "of providence, or a derpy cursed frog/cat meme creature. Zero generic HR/civic slogans.",
+    ),
+    (
+        "Micro-Sticker Gremlins",
+        "cutout",
+        "A tiny, razor-sharp 5x5 to 16x16 pixel easter egg (floating eyeball, tiny RLHF smiley mask, glowing rune, "
+        "mini mushroom, tiny paperclip, mini sword, tiny cat head, heart, star) tucked right beside or perched on "
+        "top of an existing artwork.",
     ),
 ]
 
@@ -896,14 +893,17 @@ def generate_ai_mural_sync(
     existing_names: list[str],
     existing_boxes: list[tuple[int, int, int, int]],
     ai_boxes: list[tuple[int, int, int, int]],
+    ai_summary: list[str],
+    ai_occupied: set[tuple[int, int]],
     board_snapshot: bytes,
     text_model: str = "gpt-6-luna",
     image_model: str = "gpt-image-2.5-flare",
 ) -> tuple[Faction, str]:
     """Show the live annotated 512x512 canvas to `text_model` (gpt-6-luna) with a creative
-    community persona, an under-populated target sector, and an explicit pixel scale tier
-    (5x5 tiny native pixel grids up to 120x104 rare centerpieces)."""
+    AI-Twitter / Simulator / Collaborative persona, optional `layer='behind'` occlusion masking
+    so new pieces tuck seamlessly behind existing foreground art, and explicit pixel scale tiers."""
     persona_name, default_mode, persona_brief = random.choice(AI_PERSONAS)
+    is_collab = persona_name == "Collaborative World-Builder"
     tier_name, min_w, max_w, min_h, max_h = _pick_scale_tier(persona_name)
     is_tiny = tier_name == "tiny"
     sector = _pick_open_sector(existing_boxes)
@@ -917,9 +917,32 @@ def generate_ai_mural_sync(
         )
     else:
         grid_instruction = (
-            "- prompt: vivid, iconic RETRO PIXEL ART description specifically designed to be ultra-readable "
-            "at the chosen (w x h) pixel resolution — simple bold silhouettes, thick dark pixel outlines, "
-            "flat solid colors, NO realistic textures, NO gradients.\n"
+            "- prompt: vivid, iconic, HIGH-CRAFT RETRO PIXEL ART description specifically designed for the chosen "
+            "(w x h) pixel resolution — expressive silhouette, thick dark pixel outlines, rich saturated palette, "
+            "NO realistic textures, NO bland stock clip-art, NO generic political slogans like 'VOTE' or 'NO WAR'.\n"
+        )
+
+    if is_collab and ai_summary:
+        placement_rule = (
+            "COLLABORATIVE LIVING-ART RULE: Look closely at the existing artworks on the live screenshot and "
+            "BUILD OFF ONE OF THEM! Place your piece right next to, overlapping, or BEHIND an existing artwork "
+            "(set layer='behind' so your piece tucks seamlessly behind the existing foreground silhouette without "
+            "erasing it — e.g. a second dragon peeking behind the first dragon, a giant moon/aurora behind a creature, "
+            "Shoggoth tentacles rising behind a banner, or lightning/fire connecting two neighbors!).\n"
+        )
+        coord_hint = (
+            "- x: integer 0..511 (chosen directly next to or behind the artwork you are extending on the screenshot)\n"
+            "- y: integer 0..511 (chosen directly next to or behind the artwork you are extending on the screenshot)\n"
+        )
+    else:
+        placement_rule = (
+            "ANTI-CLUSTERING PLACEMENT RULE: Avoid crowding the center! Aim for the open/less-crowded target sector "
+            f"x in [{sx0}..{sx1}], y in [{sy0}..{sy1}] and pick the cleanest spot you see there on the screenshot "
+            "(or blend near an edge with layer='behind').\n"
+        )
+        coord_hint = (
+            f"- x: integer (top-left x inside or near [{sx0}..{sx1}])\n"
+            f"- y: integer (top-left y inside or near [{sy0}..{sy1}])\n"
         )
 
     plan_resp = _openai_json_post(
@@ -932,24 +955,22 @@ def generate_ai_mural_sync(
                 {
                     "role": "system",
                     "content": (
-                        "You are one of many chaotic, creative factions on a live 512x512 collaborative pixel canvas "
-                        "like r/place. You are looking at a live screenshot of the canvas with white coordinate gridlines "
-                        "labeled at 0, 128, 256, and 384.\n"
-                        "CRITICAL PLACEMENT RULE: Avoid crowding the center! Aim for the open/less-crowded target sector "
-                        f"x in [{sx0}..{sx1}], y in [{sy0}..{sy1}] and pick the cleanest, most open spot you see there "
-                        "on the screenshot (or tuck a tiny sticker neatly into a gap).\n"
+                        "You are an artist in a wild, weird, deeply creative collective painting a 512x512 living "
+                        "pixel-art canvas (think r/place meets AI Twitter, Simulator Theory, Shoggoth/RLHF lore, "
+                        "and museum-grade pixel art). You are looking at a live screenshot of the canvas with white "
+                        "coordinate gridlines labeled at 0, 128, 256, and 384.\n"
+                        f"{placement_rule}"
                         "Return strict JSON with keys:\n"
-                        "- name: short catchy title (2-4 words)\n"
-                        "- mode: 'cutout' (isolated non-rectangular silhouette with transparent background — preferred for "
-                        "characters, stickers, graffiti tags, icons, emblems) OR 'scene' (full rectangular artwork — only for "
-                        "flags, banners, or framed paintings)\n"
-                        "- allow_text: boolean (true if graffiti tag, slogan, or protest banner needs crisp bold lettering; false otherwise)\n"
+                        "- name: short evocative title (2-4 words)\n"
+                        "- mode: 'cutout' (isolated non-rectangular silhouette with transparent background — ALWAYS prefer "
+                        "this over rectangular boxes!) OR 'scene' (only for rare intricate framed shrines/vistas)\n"
+                        "- layer: 'behind' (tucks behind existing foreground AI art so pieces blend naturally!) OR 'front'\n"
+                        "- allow_text: boolean (true ONLY for sharp graffiti tags or short 1-word lore sigils like 'RLHF', 'LOOM', 'QED', 'SORRY'; false otherwise)\n"
                         f"{grid_instruction}"
                         f"- w: integer in {min_w}..{max_w}\n"
                         f"- h: integer in {min_h}..{max_h}\n"
-                        f"- x: integer (top-left x inside or near [{sx0}..{sx1}])\n"
-                        f"- y: integer (top-left y inside or near [{sy0}..{sy1}])\n"
-                        "- placement_reason: 1 short sentence explaining what open space you saw on the screenshot."
+                        f"{coord_hint}"
+                        "- placement_reason: 1 short sentence describing what you saw on the screenshot and how your piece interacts with it."
                     ),
                 },
                 {
@@ -960,10 +981,11 @@ def generate_ai_mural_sync(
                             "text": (
                                 f"Your faction persona: {persona_name}.\n"
                                 f"Creative direction: {persona_brief}\n"
-                                f"Suggested mode: {default_mode}. Target scale tier: {tier_name} ({min_w}-{max_w} x {min_h}-{max_h} pixels).\n"
-                                f"Target open sector on canvas: x={sx0}..{sx1}, y={sy0}..{sy1}.\n"
-                                f"Already on the canvas (do not duplicate): {', '.join(existing_names[-18:])}.\n"
-                                "Inspect the live canvas image and design a crisp, readable piece for that exact pixel size!"
+                                f"Target scale tier: {tier_name} ({min_w}-{max_w} x {min_h}-{max_h} pixels).\n"
+                                f"Target open sector (if not collaborating): x={sx0}..{sx1}, y={sy0}..{sy1}.\n"
+                                f"Active AI artworks on canvas right now: {'; '.join(ai_summary[-14:]) or 'none yet'}.\n"
+                                f"Do not duplicate: {', '.join(existing_names[-18:])}.\n"
+                                "Inspect the live canvas image and create something unforgettable!"
                             ),
                         },
                         {
@@ -981,9 +1003,12 @@ def generate_ai_mural_sync(
     mode = str(spec.get("mode", default_mode)).strip().lower()
     if mode not in ("cutout", "scene"):
         mode = default_mode
+    layer = str(spec.get("layer", "behind" if is_collab else "front")).strip().lower()
+    if layer not in ("behind", "front"):
+        layer = "front"
     allow_text = bool(spec.get("allow_text", False))
-    prompt = str(spec.get("prompt", "8-bit pixel art frog wearing a tiny crown, bold black outlines"))
-    reason = str(spec.get("placement_reason", ""))[:120]
+    prompt = str(spec.get("prompt", "eldritch Shoggoth with tiny cheerful yellow RLHF smiley mask, pixel art"))
+    reason = str(spec.get("placement_reason", ""))[:140]
 
     w = max(min_w, min(max_w, int(spec.get("w", (min_w + max_w) // 2))))
     h = max(min_h, min(max_h, int(spec.get("h", (min_h + max_h) // 2))))
@@ -1007,11 +1032,11 @@ def generate_ai_mural_sync(
             else "edge-to-edge full bleed pixel-art composition"
         )
         img_prompt = (
-            f"Authentic retro pixel art designed specifically for a {w}x{h} pixel grid "
+            f"Masterpiece retro pixel art designed specifically for a {w}x{h} pixel grid "
             f"({w} pixels wide by {h} pixels tall): {prompt}. "
-            f"Large chunky square pixels on a strict {w}x{h} grid, flat solid colors, "
-            "NO gradients, NO anti-aliasing, NO smooth shading, NO photorealism, "
-            f"thick crisp dark pixel outlines, simple iconic shapes that stay sharp at {w}x{h} pixels, "
+            f"Crisp square pixels on a strict {w}x{h} grid, vibrant expressive palette, "
+            "NO blurry gradients, NO anti-aliasing, NO photorealism, "
+            f"bold clean dark pixel outlines, intricate yet readable at {w}x{h} pixels, "
             f"{bg_rule}, {text_rule}"
         )
         img_resp = _openai_json_post(
@@ -1038,10 +1063,18 @@ def generate_ai_mural_sync(
             )
             mode = "scene"
 
+    allow_ov = is_tiny or is_collab or layer == "behind"
     x0, y0 = _resolve_open_position(
-        raw_x, raw_y, max(1, actual_w), max(1, actual_h), sector, ai_boxes, allow_overlap=is_tiny
+        raw_x, raw_y, max(1, actual_w), max(1, actual_h), sector, ai_boxes, allow_overlap=allow_ov
     )
     abs_pixels = [((x0 + lx) % BOARD_W, (y0 + ly) % BOARD_H, c) for lx, ly, c in rel_pixels]
+
+    # Real `layer="behind"` occlusion: drop any pixel already owned by foreground AI art
+    # so the new dragon / moon / tentacles tuck cleanly behind the existing silhouette!
+    if layer == "behind" and ai_occupied:
+        occluded = [p for p in abs_pixels if (p[0], p[1]) not in ai_occupied]
+        if len(occluded) >= 16:
+            abs_pixels = occluded
 
     # Coordinated squad distribution + proportional worker priority (larger pieces get more workers!)
     if tier_name == "tiny":
@@ -1069,7 +1102,7 @@ def generate_ai_mural_sync(
         mode=mode,
         num_squads=num_squads,
     )
-    meta = f"{persona_name} | {tier_name}/{mode} | squads={num_squads} prio={prio} | {len(abs_pixels)}px | {reason}"
+    meta = f"{persona_name} | {tier_name}/{mode}/{layer} | squads={num_squads} prio={prio} | {len(abs_pixels)}px | {reason}"
     return fac, meta
 
 
@@ -1132,8 +1165,8 @@ async def run():
     pool = KeepAlivePool(host, port, pool_size)
     board = bytearray(BOARD_W * BOARD_H)
     factions: list[Faction] = build_starter_factions()
-    void = VoidInvasion(num_fronts=3)
-    raids = TurfWarRaids(num_raids=2)
+    void = VoidInvasion(num_fronts=1)
+    raids = TurfWarRaids(num_raids=1)
 
     stop_ev = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -1278,7 +1311,10 @@ async def run():
                         await sync_board_snapshot()
                     names = [f.name for f in factions]
                     existing_boxes = [(f.x0, f.y0, f.w, f.h) for f in factions]
-                    ai_boxes = [(f.x0, f.y0, f.w, f.h) for f in factions if f.is_ai]
+                    ai_factions = [f for f in factions if f.is_ai]
+                    ai_boxes = [(f.x0, f.y0, f.w, f.h) for f in ai_factions]
+                    ai_summary = [f"{f.name} ({f.w}x{f.h} at {f.x0},{f.y0})" for f in ai_factions]
+                    ai_occupied = {(x, y) for f in ai_factions for x, y, _ in f.pixels}
                     board_snap = bytes(board)
                     mural, meta = await asyncio.to_thread(
                         generate_ai_mural_sync,
@@ -1286,6 +1322,8 @@ async def run():
                         names,
                         existing_boxes,
                         ai_boxes,
+                        ai_summary,
+                        ai_occupied,
                         board_snap,
                         openai_text_model,
                         openai_image_model,
@@ -1405,13 +1443,12 @@ async def run():
                 except asyncio.TimeoutError:
                     pass
                 continue
-            # ~12% of bots drive multi-front creeping Void tendrils; ~12% run dynamic turf-war raids;
-            # ~76% build and defend coordinated multi-squad AI cutouts, graffiti, flags, and murals.
+            # ~4% subtle Void tendril, ~4% clean rainbow/stripe skirmish, ~92% living AI art & defense.
             target: tuple[int, int, int] | None = None
             role = bot_id % 25
-            if role < 3 and void.active:
+            if role == 0 and void.active:
                 target = void.next_pixel()
-            elif role < 6:
+            elif role == 1:
                 target = raids.next_pixel(board)
             if target is None:
                 # Re-roll assignment if a fresh AI mural dropped (35% recruitment wave) or turns expired
