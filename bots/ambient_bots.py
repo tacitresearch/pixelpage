@@ -146,13 +146,13 @@ def quantize_image_to_palette(
         scale = min(target_w / max(1, src_w), target_h / max(1, src_h))
         w = max(8, min(target_w, int(round(src_w * scale))))
         h = max(8, min(target_h, int(round(src_h * scale))))
-        im = rgba.resize((w, h), Image.Resampling.LANCZOS)
+        im = rgba.resize((w, h), Image.Resampling.BOX)
         px = im.load()
         mask = [[px[x, y][3] >= 128 for x in range(w)] for y in range(h)]
         buf = [[[float(px[x, y][0]), float(px[x, y][1]), float(px[x, y][2])] for x in range(w)] for y in range(h)]
     else:
         w, h = target_w, target_h
-        im = img.convert("RGB").resize((w, h), Image.Resampling.LANCZOS)
+        im = img.convert("RGB").resize((w, h), Image.Resampling.BOX)
         px = im.load()
         mask = [[True for _ in range(w)] for _ in range(h)]
         buf = [[[float(px[x, y][0]), float(px[x, y][1]), float(px[x, y][2])] for x in range(w)] for y in range(h)]
@@ -171,10 +171,10 @@ def quantize_image_to_palette(
             ci = nearest_palette_idx(r, g, b)
             out.append((x, y, ci))
             pr, pg, pb = PALETTE_RGB[ci]
-            # Mild Floyd-Steinberg error diffusion (0.55 keeps pixel art crisp and bold)
-            er = (r - pr) * 0.55
-            eg = (g - pg) * 0.55
-            eb = (b - pb) * 0.55
+            # Subtle Floyd-Steinberg error diffusion (0.25 keeps flat pixel-art colors bold and crisp)
+            er = (r - pr) * 0.25
+            eg = (g - pg) * 0.25
+            eb = (b - pb) * 0.25
             for dx, dy, wt in ((1, 0, 7 / 16), (-1, 1, 3 / 16), (0, 1, 5 / 16), (1, 1, 1 / 16)):
                 nx, ny = x + dx, y + dy
                 if 0 <= nx < w and 0 <= ny < h and mask[ny][nx]:
@@ -787,31 +787,140 @@ AI_PERSONAS = [
 ]
 
 
+PALETTE_CHAR_MAP = {
+    "W": 0, "g": 1, "s": 2, "d": 3, "K": 4, "m": 5, "R": 6, "O": 7,
+    "a": 8, "Y": 9, "c": 10, "G": 11, "e": 12, "L": 13, "t": 14, "T": 15,
+    "C": 16, "B": 17, "b": 18, "S": 19, "i": 20, "I": 21, "p": 22, "P": 23,
+    "v": 24, "l": 25, "M": 26, "k": 27, "r": 28, "N": 29, "n": 30, "h": 31,
+}
+
+PALETTE_LEGEND = (
+    "'.'=transparent, W=white, g=lightgray, d=darkgray, K=black, R=red, O=orange, Y=yellow, "
+    "c=cream, G=darkgreen, L=lime, C=cyan, B=darkblue, b=blue, S=skyblue, P=purple, v=lavender, "
+    "M=magenta, k=pink, N=brown, h=peach"
+)
+
+
 def _pick_scale_tier(persona_name: str) -> tuple[str, int, int, int, int]:
-    """Return `(tier_name, min_w, max_w, min_h, max_h)` for genuine size variety."""
+    """Return `(tier_name, min_w, max_w, min_h, max_h)` spanning 5x5 tiny icons up to rare large murals."""
     if persona_name == "Micro-Sticker Bombers":
-        return ("micro", 22, 38, 22, 38)
+        return ("tiny", 5, 16, 5, 16) if random.random() < 0.65 else ("small", 18, 30, 18, 30)
     r = random.random()
-    if r < 0.28:
-        return ("micro", 24, 42, 24, 42)
-    if r < 0.78:
-        return ("medium", 48, 88, 44, 84)
-    return ("large", 96, 152, 72, 132)
+    if r < 0.22:
+        return ("tiny", 5, 16, 5, 16)
+    if r < 0.52:
+        return ("small", 18, 34, 18, 34)
+    if r < 0.82:
+        return ("medium", 36, 62, 34, 58)
+    if r < 0.96:
+        return ("large", 66, 94, 56, 86)
+    return ("mega", 96, 120, 76, 104)
+
+
+def _pick_open_sector(existing_boxes: list[tuple[int, int, int, int]]) -> tuple[int, int, int, int]:
+    """Divide the 512x512 board into 16 sectors (4x4 of 128x128) and sample one of the
+    least-crowded sectors inversely weighted by occupancy to eliminate center-clustering."""
+    counts = [0] * 16
+    for bx, by, bw, bh in existing_boxes:
+        cx0, cx1 = max(0, bx // 128), min(3, (bx + max(1, bw) - 1) // 128)
+        cy0, cy1 = max(0, by // 128), min(3, (by + max(1, bh) - 1) // 128)
+        for cy in range(cy0, cy1 + 1):
+            for cx in range(cx0, cx1 + 1):
+                counts[cy * 4 + cx] += 1
+    weights = [1.0 / ((1 + c) ** 2.2) for c in counts]
+    idx = random.choices(range(16), weights=weights, k=1)[0]
+    sx0 = (idx % 4) * 128
+    sy0 = (idx // 4) * 128
+    return sx0, sy0, sx0 + 128, sy0 + 128
+
+
+def _overlap_ratio(x: int, y: int, w: int, h: int, boxes: list[tuple[int, int, int, int]]) -> float:
+    area = max(1, w * h)
+    best = 0.0
+    for bx, by, bw, bh in boxes:
+        ix = max(0, min(x + w, bx + bw) - max(x, bx))
+        iy = max(0, min(y + h, by + bh) - max(y, by))
+        if ix > 0 and iy > 0:
+            best = max(best, (ix * iy) / area)
+    return best
+
+
+def _resolve_open_position(
+    x0: int,
+    y0: int,
+    w: int,
+    h: int,
+    sector: tuple[int, int, int, int],
+    ai_boxes: list[tuple[int, int, int, int]],
+    allow_overlap: bool,
+) -> tuple[int, int]:
+    """Keep the model's chosen `(x0, y0)` if open; otherwise nudge to the least-overlapping spot
+    in the target open sector so pieces spread organically across the entire 512x512 canvas."""
+    x0 = max(0, min(BOARD_W - w, x0))
+    y0 = max(0, min(BOARD_H - h, y0))
+    if allow_overlap or not ai_boxes or _overlap_ratio(x0, y0, w, h, ai_boxes) <= 0.35:
+        return x0, y0
+    sx0, sy0, sx1, sy1 = sector
+    best_x, best_y, best_ov = x0, y0, _overlap_ratio(x0, y0, w, h, ai_boxes)
+    for _ in range(20):
+        cx = random.randint(max(0, sx0 - 16), min(BOARD_W - w, max(0, sx1 - w + 16)))
+        cy = random.randint(max(0, sy0 - 16), min(BOARD_H - h, max(0, sy1 - h + 16)))
+        ov = _overlap_ratio(cx, cy, w, h, ai_boxes)
+        if ov < best_ov:
+            best_x, best_y, best_ov = cx, cy, ov
+            if best_ov == 0.0:
+                break
+    return best_x, best_y
+
+
+def _parse_native_pixel_grid(rows: list[str], max_w: int, max_h: int) -> tuple[list[tuple[int, int, int]], int, int]:
+    """Parse a native LLM pixel-art character grid (`'.'` = transparent, chars in PALETTE_CHAR_MAP)."""
+    clean_rows = [str(r) for r in rows[:max_h] if isinstance(r, str) and r]
+    if not clean_rows:
+        return [], 0, 0
+    w = min(max_w, max(len(r) for r in clean_rows))
+    h = len(clean_rows)
+    out: list[tuple[int, int, int]] = []
+    for y, row in enumerate(clean_rows):
+        for x, ch in enumerate(row[:w]):
+            if ch in (".", " "):
+                continue
+            ci = PALETTE_CHAR_MAP.get(ch)
+            if ci is not None:
+                out.append((x, y, ci))
+    return out, w, h
 
 
 def generate_ai_mural_sync(
     api_key: str,
     existing_names: list[str],
+    existing_boxes: list[tuple[int, int, int, int]],
+    ai_boxes: list[tuple[int, int, int, int]],
     board_snapshot: bytes,
     text_model: str = "gpt-6-luna",
     image_model: str = "gpt-image-2.5-flare",
 ) -> tuple[Faction, str]:
     """Show the live annotated 512x512 canvas to `text_model` (gpt-6-luna) with a creative
-    community persona and scale tier, render via `image_model` (gpt-image-2.5-flare, using
-    transparent backgrounds for non-rectangular cutouts), and quantize to the 32-color palette."""
+    community persona, an under-populated target sector, and an explicit pixel scale tier
+    (5x5 tiny native pixel grids up to 120x104 rare centerpieces)."""
     persona_name, default_mode, persona_brief = random.choice(AI_PERSONAS)
     tier_name, min_w, max_w, min_h, max_h = _pick_scale_tier(persona_name)
+    is_tiny = tier_name == "tiny"
+    sector = _pick_open_sector(existing_boxes)
+    sx0, sy0, sx1, sy1 = sector
     screenshot_uri = render_board_screenshot_b64(board_snapshot)
+
+    if is_tiny:
+        grid_instruction = (
+            f"- grid: array of h strings, each of length w, drawing the EXACT pixel-by-pixel sprite directly! "
+            f"Use these palette characters: {PALETTE_LEGEND}.\n"
+        )
+    else:
+        grid_instruction = (
+            "- prompt: vivid, iconic RETRO PIXEL ART description specifically designed to be ultra-readable "
+            "at the chosen (w x h) pixel resolution — simple bold silhouettes, thick dark pixel outlines, "
+            "flat solid colors, NO realistic textures, NO gradients.\n"
+        )
 
     plan_resp = _openai_json_post(
         api_key,
@@ -826,20 +935,21 @@ def generate_ai_mural_sync(
                         "You are one of many chaotic, creative factions on a live 512x512 collaborative pixel canvas "
                         "like r/place. You are looking at a live screenshot of the canvas with white coordinate gridlines "
                         "labeled at 0, 128, 256, and 384.\n"
-                        "Study the screenshot first! Pick a smart, interesting spot: tuck tiny stickers onto flags or borders, "
-                        "spray graffiti over boring/messy patches, place characters so they interact with neighbors, or claim "
-                        "underused space for a large mural. Do NOT blindly stamp over other fresh iconic art unless photobombing playfully.\n"
+                        "CRITICAL PLACEMENT RULE: Avoid crowding the center! Aim for the open/less-crowded target sector "
+                        f"x in [{sx0}..{sx1}], y in [{sy0}..{sy1}] and pick the cleanest, most open spot you see there "
+                        "on the screenshot (or tuck a tiny sticker neatly into a gap).\n"
                         "Return strict JSON with keys:\n"
                         "- name: short catchy title (2-4 words)\n"
-                        "- mode: 'cutout' (isolated non-rectangular silhouette with transparent background — preferred for characters, "
-                        "stickers, graffiti tags, icons, emblems) OR 'scene' (full rectangular artwork — only for flags, banners, or framed paintings)\n"
+                        "- mode: 'cutout' (isolated non-rectangular silhouette with transparent background — preferred for "
+                        "characters, stickers, graffiti tags, icons, emblems) OR 'scene' (full rectangular artwork — only for "
+                        "flags, banners, or framed paintings)\n"
                         "- allow_text: boolean (true if graffiti tag, slogan, or protest banner needs crisp bold lettering; false otherwise)\n"
-                        "- prompt: vivid, imaginative 16-bit pixel-art visual description with bold black outlines and saturated colors\n"
+                        f"{grid_instruction}"
                         f"- w: integer in {min_w}..{max_w}\n"
                         f"- h: integer in {min_h}..{max_h}\n"
-                        "- x: integer 0..511 (top-left x chosen from the screenshot)\n"
-                        "- y: integer 0..511 (top-left y chosen from the screenshot)\n"
-                        "- placement_reason: 1 short sentence explaining what you saw on the screenshot and why you picked (x, y)."
+                        f"- x: integer (top-left x inside or near [{sx0}..{sx1}])\n"
+                        f"- y: integer (top-left y inside or near [{sy0}..{sy1}])\n"
+                        "- placement_reason: 1 short sentence explaining what open space you saw on the screenshot."
                     ),
                 },
                 {
@@ -850,9 +960,10 @@ def generate_ai_mural_sync(
                             "text": (
                                 f"Your faction persona: {persona_name}.\n"
                                 f"Creative direction: {persona_brief}\n"
-                                f"Suggested mode: {default_mode}. Target scale tier: {tier_name} ({min_w}-{max_w} x {min_h}-{max_h} px).\n"
+                                f"Suggested mode: {default_mode}. Target scale tier: {tier_name} ({min_w}-{max_w} x {min_h}-{max_h} pixels).\n"
+                                f"Target open sector on canvas: x={sx0}..{sx1}, y={sy0}..{sy1}.\n"
                                 f"Already on the canvas (do not duplicate): {', '.join(existing_names[-18:])}.\n"
-                                "Inspect the live canvas image and design the next piece!"
+                                "Inspect the live canvas image and design a crisp, readable piece for that exact pixel size!"
                             ),
                         },
                         {
@@ -871,62 +982,81 @@ def generate_ai_mural_sync(
     if mode not in ("cutout", "scene"):
         mode = default_mode
     allow_text = bool(spec.get("allow_text", False))
-    prompt = str(spec.get("prompt", "16-bit pixel art frog wearing a tiny crown, bold black outlines"))
+    prompt = str(spec.get("prompt", "8-bit pixel art frog wearing a tiny crown, bold black outlines"))
     reason = str(spec.get("placement_reason", ""))[:120]
 
     w = max(min_w, min(max_w, int(spec.get("w", (min_w + max_w) // 2))))
     h = max(min_h, min(max_h, int(spec.get("h", (min_h + max_h) // 2))))
-    x0 = max(0, min(BOARD_W - w, int(spec.get("x", random.randint(0, BOARD_W - w)))))
-    y0 = max(0, min(BOARD_H - h, int(spec.get("y", random.randint(0, BOARD_H - h)))))
+    raw_x = int(spec.get("x", random.randint(sx0, max(sx0, min(BOARD_W - w, sx1 - w)))))
+    raw_y = int(spec.get("y", random.randint(sy0, max(sy0, min(BOARD_H - h, sy1 - h)))))
 
-    is_cutout = mode == "cutout"
-    text_rule = "bold legible pixel lettering, no watermark." if allow_text else "no text, no watermark."
-    if is_cutout:
-        style_suffix = (
-            "Crisp 16-bit pixel art sprite, bold dark outlines, vibrant saturated colors, "
-            f"single clean iconic silhouette centered on a completely transparent empty background, no box or frame, {text_rule}"
-        )
-    else:
-        style_suffix = (
-            "Crisp 16-bit pixel art style, bold dark outlines, vibrant saturated colors, "
-            f"edge-to-edge full bleed composition, {text_rule}"
-        )
+    rel_pixels: list[tuple[int, int, int]] = []
+    actual_w, actual_h = w, h
 
-    img_body = {
-        "model": image_model,
-        "prompt": f"{prompt}. {style_suffix}",
-        "size": "1024x1024",
-        "quality": "low",
-        "background": "transparent" if is_cutout else "opaque",
-    }
-    img_resp = _openai_json_post(
-        api_key,
-        "https://api.openai.com/v1/images/generations",
-        img_body,
-        timeout=90.0,
-    )
-    b64 = img_resp["data"][0]["b64_json"]
-    raw_png = base64.b64decode(b64)
-    im = Image.open(io.BytesIO(raw_png))
-    rel_pixels, actual_w, actual_h = quantize_image_to_palette(
-        im, w, h, transparent=is_cutout, border=False
-    )
-    # Fallback in case an image had almost no opaque pixels
-    if len(rel_pixels) < 24:
+    # For tiny 5x5..16x16 icons, use the model's direct native pixel grid (zero blur, $0 image cost!)
+    if is_tiny and isinstance(spec.get("grid"), list):
+        rel_pixels, actual_w, actual_h = _parse_native_pixel_grid(spec["grid"], max_w, max_h)
+
+    # Otherwise render true chunky pixel art at explicit (w x h) resolution via gpt-image-2.5-flare
+    if len(rel_pixels) < 12:
+        is_cutout = mode == "cutout"
+        text_rule = "bold legible blocky pixel lettering, no watermark." if allow_text else "no text, no watermark."
+        bg_rule = (
+            "single clean iconic silhouette centered on a completely transparent empty background, no box or frame"
+            if is_cutout
+            else "edge-to-edge full bleed pixel-art composition"
+        )
+        img_prompt = (
+            f"Authentic retro pixel art designed specifically for a {w}x{h} pixel grid "
+            f"({w} pixels wide by {h} pixels tall): {prompt}. "
+            f"Large chunky square pixels on a strict {w}x{h} grid, flat solid colors, "
+            "NO gradients, NO anti-aliasing, NO smooth shading, NO photorealism, "
+            f"thick crisp dark pixel outlines, simple iconic shapes that stay sharp at {w}x{h} pixels, "
+            f"{bg_rule}, {text_rule}"
+        )
+        img_resp = _openai_json_post(
+            api_key,
+            "https://api.openai.com/v1/images/generations",
+            {
+                "model": image_model,
+                "prompt": img_prompt,
+                "size": "1024x1024",
+                "quality": "low",
+                "background": "transparent" if is_cutout else "opaque",
+            },
+            timeout=90.0,
+        )
+        b64 = img_resp["data"][0]["b64_json"]
+        raw_png = base64.b64decode(b64)
+        im = Image.open(io.BytesIO(raw_png))
         rel_pixels, actual_w, actual_h = quantize_image_to_palette(
-            im, w, h, transparent=False, border=False
+            im, w, h, transparent=is_cutout, border=False
         )
-        mode = "scene"
+        if len(rel_pixels) < 16:
+            rel_pixels, actual_w, actual_h = quantize_image_to_palette(
+                im, w, h, transparent=False, border=False
+            )
+            mode = "scene"
+
+    x0, y0 = _resolve_open_position(
+        raw_x, raw_y, max(1, actual_w), max(1, actual_h), sector, ai_boxes, allow_overlap=is_tiny
+    )
     abs_pixels = [((x0 + lx) % BOARD_W, (y0 + ly) % BOARD_H, c) for lx, ly, c in rel_pixels]
-    # Coordinated squad distribution (1..5 agents/crews splitting the same piece spatially)
-    if tier_name == "micro":
+
+    # Coordinated squad distribution + proportional worker priority (larger pieces get more workers!)
+    if tier_name == "tiny":
+        num_squads = 1
+    elif tier_name == "small":
         num_squads = random.choices([1, 2], weights=[0.65, 0.35], k=1)[0]
     elif tier_name == "medium":
-        num_squads = random.choices([1, 2, 3, 4], weights=[0.10, 0.35, 0.40, 0.15], k=1)[0]
+        num_squads = random.choices([2, 3], weights=[0.55, 0.45], k=1)[0]
+    elif tier_name == "large":
+        num_squads = random.choices([3, 4], weights=[0.50, 0.50], k=1)[0]
     else:
-        num_squads = random.choices([3, 4, 5], weights=[0.25, 0.40, 0.35], k=1)[0]
-    # Priority scales with squad count so multi-squad murals recruit proportionally more builders
-    prio = (24 if tier_name == "micro" else (30 if tier_name == "medium" else 36)) + num_squads * 3
+        num_squads = random.choices([4, 5], weights=[0.45, 0.55], k=1)[0]
+
+    # Worker share scales cleanly with sqrt(pixel_count) so tiny icons get ~1/6th the bots of a large mural
+    prio = max(6, min(68, int(round(math.sqrt(max(1, len(abs_pixels))) * 0.85)) + num_squads * 2))
     fac = Faction(
         name=f"AI:{name}",
         x0=x0,
@@ -939,7 +1069,7 @@ def generate_ai_mural_sync(
         mode=mode,
         num_squads=num_squads,
     )
-    meta = f"{persona_name} | {tier_name}/{mode} | squads={num_squads} | {len(abs_pixels)}px | {reason}"
+    meta = f"{persona_name} | {tier_name}/{mode} | squads={num_squads} prio={prio} | {len(abs_pixels)}px | {reason}"
     return fac, meta
 
 
@@ -1147,11 +1277,15 @@ async def run():
                     if state["cursor"] == 0:
                         await sync_board_snapshot()
                     names = [f.name for f in factions]
+                    existing_boxes = [(f.x0, f.y0, f.w, f.h) for f in factions]
+                    ai_boxes = [(f.x0, f.y0, f.w, f.h) for f in factions if f.is_ai]
                     board_snap = bytes(board)
                     mural, meta = await asyncio.to_thread(
                         generate_ai_mural_sync,
                         openai_key,
                         names,
+                        existing_boxes,
+                        ai_boxes,
                         board_snap,
                         openai_text_model,
                         openai_image_model,
