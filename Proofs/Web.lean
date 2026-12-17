@@ -44,4 +44,14 @@ theorem router_405_on_wrong_method (config : Config) (proxy : TrustedProxyConfig
     (hnotSubPre := Router.subPreflight?_eq_none _ req rfl), ?_⟩
   simp [router]
 
+/-- **Cross-Site WebSocket Hijacking (CSWSH) guard**: any browser WebSocket upgrade carrying an
+`Origin` header that does not match `origin` is rejected fail-closed (`checkWsOrigin = false`)
+by `readSubRouter`'s policy. -/
+theorem readSubRouter_ws_enforces_origin (config : Config) (proxy : TrustedProxyConfig)
+    (origin origHdr : String) (req : Request) (auth : Option (AuthenticatedAs Unit))
+    (hhdr : req.header? "origin" = some origHdr) (hbad : req.sameOrigin origin = false) :
+    checkWsOrigin (readSubRouter config proxy origin).auth
+      ((readSubRouter config proxy origin).defaultPolicy.getD {}) req auth = false :=
+  checkWsOrigin_cross_origin_false _ _ req auth origin origHdr rfl rfl hhdr hbad
+
 end PixelPage.Web

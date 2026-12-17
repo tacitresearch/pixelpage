@@ -14,14 +14,17 @@ lanes_gate [
   PixelPage.prunes_preserve,
   PixelPage.first_keeps,
   PixelPage.placePixel_commits,
+  PixelPage.placePixel_preserves_other_pixels,
   PixelPage.placePixel_refused_during_cooldown,
   PixelPage.pruneEventsBefore_commits,
   PixelPage.pruneCooldownsBefore_commits,
   PixelPage.chunkCoord_injective,
   PixelPage.materializeCanvas_size,
   PixelPage.materializeCanvas_at,
+  PixelPage.materializeCanvas_of_unique_chunk,
   PixelPage.cooldownElapsed_clock_skew,
   PixelPage.Web.router_routesDisjoint,
   PixelPage.Web.router_enforces_csrf,
-  PixelPage.Web.router_405_on_wrong_method
+  PixelPage.Web.router_405_on_wrong_method,
+  PixelPage.Web.readSubRouter_ws_enforces_origin
 ]

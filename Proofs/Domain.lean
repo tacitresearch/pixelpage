@@ -100,6 +100,17 @@ theorem setChunkPixel_get {bs : ByteArray} (hbs : bs.size = chunkBytes) {offset 
   simp only [hlt, ↓reduceDIte]
   rw [Array.getElem?_set_self hlt]
 
+/-- Setting pixel at `off₁` on a 256-byte chunk leaves every other offset `off₂ ≠ off₁` unchanged. -/
+theorem setChunkPixel_get_ne {bs : ByteArray} (hbs : bs.size = chunkBytes)
+    {off₁ off₂ : Nat} (hne : off₁ ≠ off₂) (color : ColorIdx) :
+    (setChunkPixel bs off₁ color).data[off₂]? = bs.data[off₂]? := by
+  unfold setChunkPixel
+  simp only [hbs, ↓reduceIte]
+  split
+  · rename_i hlt
+    rw [Array.getElem?_set_ne hlt hne]
+  · rfl
+
 /-- Every command in `cmdHandler` preserves `ValidBoard`. -/
 theorem cmd_preserves (config : Config) :
     CmdPreserves (cmdHandler config).run ValidBoard := by
@@ -533,5 +544,184 @@ theorem cooldownElapsed_clock_skew {lastMs nowMs : Int64} {cooldownMs : Cooldown
   unfold cooldownElapsed
   simp only [decide_eq_false_iff_not]
   omega
+
+/-- **Intra-chunk & cross-chunk neighbor preservation**: placing a pixel at `(x, y)` leaves every
+other pixel `(x', y') ≠ (x, y)` — including all 255 neighbors inside the same 16×16 chunk —
+completely unchanged. -/
+theorem placePixel_preserves_other_pixels (cooldownMs : CooldownMs) (actorKey : String)
+    (x y : Coord) (color : ColorIdx) {m : Moment} {db : PixelPageDb}
+    (hinv : ValidBoard db)
+    (hready : ∀ prev, db.cooldowns.get actorKey = some prev →
+      cooldownElapsed prev.last_placed_ms (Int64.ofNat m.now_ms) cooldownMs = true) :
+    (placePixel cooldownMs actorKey x y color).wpTotal (fun _ db' =>
+      ∀ (x' y' : Coord), (x' ≠ x ∨ y' ≠ y) →
+        (((db'.chunks.get (chunkIdOf x' y')).map (·.pixels)).getD emptyChunkBytes).data[localOffsetOf x' y']? =
+          (((db.chunks.get (chunkIdOf x' y')).map (·.pixels)).getD emptyChunkBytes).data[localOffsetOf x' y']?) m db := by
+  have hcurSz : (((db.chunks.get (chunkIdOf x y)).map (·.pixels)).getD emptyChunkBytes).size = chunkBytes := by
+    cases hg : db.chunks.get (chunkIdOf x y) with
+    | none => exact emptyChunkBytes_size
+    | some row => exact (hinv.1 _ ((TableMap.get_some_iff_mem _ _ _).mp hg)).2.2.1
+  have hpres : ∀ (x' y' : Coord), (x' ≠ x ∨ y' ≠ y) →
+      ∀ (now : Int64),
+      ((((db.chunks.upsert (chunkIdOf x y)
+        { chunk_id := chunkIdOf x y
+          pixels := setChunkPixel (((db.chunks.get (chunkIdOf x y)).map (·.pixels)).getD emptyChunkBytes)
+            (localOffsetOf x y) color
+          updated_at_ms := now }).get (chunkIdOf x' y')).map (·.pixels)).getD emptyChunkBytes).data[localOffsetOf x' y']? =
+        (((db.chunks.get (chunkIdOf x' y')).map (·.pixels)).getD emptyChunkBytes).data[localOffsetOf x' y']? := by
+    intro x' y' hne now
+    by_cases hcid : chunkIdOf x' y' = chunkIdOf x y
+    · have hoffNe : localOffsetOf x y ≠ localOffsetOf x' y' := by
+        intro heq
+        have ⟨hx, hy⟩ := chunkCoord_injective hcid.symm heq
+        rcases hne with h | h
+        · exact h hx.symm
+        · exact h hy.symm
+      rw [hcid, TableMap.get_upsert]
+      simp only [beq_self_eq_true, ↓reduceIte, Option.map_some, Option.getD_some]
+      exact setChunkPixel_get_ne hcurSz hoffNe color
+    · rw [TableMap.get_upsert]
+      simp only [beq_iff_eq, hcid, ↓reduceIte]
+  unfold placePixel
+  db_wp
+  cases hcd : db.cooldowns.get actorKey with
+  | none =>
+    db_wp
+    intro eid x' y' hne
+    exact hpres x' y' hne (Int64.ofNat m.now_ms)
+  | some prev =>
+    have hel : cooldownElapsed prev.last_placed_ms (Int64.ofNat m.now_ms) cooldownMs = true := hready prev hcd
+    simp only [hel, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    db_wp
+    intro eid x' y' hne
+    exact hpres x' y' hne (Int64.ofNat m.now_ms)
+
+/-- `blitChunkRows` leaves every pixel outside chunk `(cx, cy)` untouched. -/
+theorem blitChunkRows_preserves_other (pixels : ByteArray) (cx cy rows : Nat) (buf : ByteArray)
+    (hcx : cx < chunksPerSide) (hcy : cy < chunksPerSide) (hr : rows ≤ chunkSize)
+    (hp : pixels.size = chunkBytes) (hb : buf.size = boardWidth * boardHeight)
+    (px py : Nat) (hpx : px < boardWidth) (hpy : py < boardHeight)
+    (hother : px / chunkSize ≠ cx ∨ py / chunkSize ≠ cy) :
+    (blitChunkRows pixels cx cy rows buf).data[py * boardWidth + px]? = buf.data[py * boardWidth + px]? := by
+  induction rows generalizing buf with
+  | zero => rfl
+  | succ r ih =>
+    unfold blitChunkRows
+    have hszStep : (ByteArray.copySlice pixels (r * chunkSize) buf
+        ((cy * chunkSize + r) * boardWidth + cx * chunkSize) chunkSize false).size =
+        boardWidth * boardHeight := by
+      rw [copySlice_size]; exact hb
+      · simp only [chunkBytes, chunkSize] at hp hr ⊢; omega
+      · simp only [boardWidth, boardHeight, chunkSize, chunksPerSide] at hcx hcy hr hb ⊢; omega
+    rw [ih _ (by omega) hszStep]
+    have hidxLt : py * boardWidth + px < boardWidth * boardHeight := by
+      simp only [boardWidth, boardHeight] at hpx hpy ⊢; omega
+    have hszStepData : (ByteArray.copySlice pixels (r * chunkSize) buf
+        ((cy * chunkSize + r) * boardWidth + cx * chunkSize) chunkSize false).data.size =
+        boardWidth * boardHeight := hszStep
+    have hbData : buf.data.size = boardWidth * boardHeight := hb
+    have h1 : py * boardWidth + px <
+        (ByteArray.copySlice pixels (r * chunkSize) buf
+          ((cy * chunkSize + r) * boardWidth + cx * chunkSize) chunkSize false).data.size := by omega
+    have h2 : py * boardWidth + px < buf.data.size := by omega
+    rw [Array.getElem?_eq_getElem h1, Array.getElem?_eq_getElem h2]
+    congr 1
+    rw [copySlice_getElem_eq pixels buf (r * chunkSize)
+      ((cy * chunkSize + r) * boardWidth + cx * chunkSize) chunkSize false
+      (by simp only [chunkBytes, chunkSize] at hp hr ⊢; omega)
+      (by simp only [boardWidth, boardHeight, chunkSize, chunksPerSide] at hcx hcy hr hb ⊢; omega)]
+    have hout : ¬(((cy * chunkSize + r) * boardWidth + cx * chunkSize ≤ py * boardWidth + px) ∧
+        (py * boardWidth + px < (cy * chunkSize + r) * boardWidth + cx * chunkSize + chunkSize)) := by
+      rcases hother with h | h <;>
+        (simp only [boardWidth, boardHeight, chunkSize, chunksPerSide] at hcx hcy hr hpx hpy h ⊢; omega)
+    simp only [hout, ↓reduceDIte]
+
+/-- `blitChunk` leaves every pixel `(x, y)` belonging to a different chunk untouched. -/
+theorem blitChunk_preserves_other (buf : ByteArray) (ch : ChunkRow) (x y : Coord)
+    (hb : buf.size = boardWidth * boardHeight)
+    (hne : ch.chunk_id ≠ chunkIdOf x y) :
+    (blitChunk buf ch).data[y.val.toInt.toNat * boardWidth + x.val.toInt.toNat]? =
+      buf.data[y.val.toInt.toNat * boardWidth + x.val.toInt.toNat]? := by
+  have hx0 : (0 : Int) ≤ x.val.toInt := by simpa [Int64.le_iff_toInt_le] using x.property.1
+  have hx1 : x.val.toInt < 512 := by simpa [Int64.lt_iff_toInt_lt] using x.property.2
+  have hy0 : (0 : Int) ≤ y.val.toInt := by simpa [Int64.le_iff_toInt_le] using y.property.1
+  have hy1 : y.val.toInt < 512 := by simpa [Int64.lt_iff_toInt_lt] using y.property.2
+  unfold blitChunk
+  dsimp only
+  split
+  · rename_i h
+    have hother : x.val.toInt.toNat / chunkSize ≠ ch.chunk_id.toInt.toNat % chunksPerSide ∨
+        y.val.toInt.toNat / chunkSize ≠ ch.chunk_id.toInt.toNat / chunksPerSide := by
+      by_cases h1 : x.val.toInt.toNat / chunkSize = ch.chunk_id.toInt.toNat % chunksPerSide
+      · by_cases h2 : y.val.toInt.toNat / chunkSize = ch.chunk_id.toInt.toNat / chunksPerSide
+        · exfalso
+          have hcidEq : ch.chunk_id.toInt = (chunkIdOf x y).toInt := by
+            unfold chunkIdOf; dsimp only
+            rw [Int64.toInt_ofNat_of_lt (by omega)]
+            simp only [chunkSize, chunksPerSide, chunkCount] at h h1 h2 ⊢
+            omega
+          exact hne (Int64.toInt_inj.mp hcidEq)
+        · exact .inr h2
+      · exact .inl h1
+    exact blitChunkRows_preserves_other ch.pixels _ _ chunkSize buf
+      (by simp only [chunksPerSide, chunkCount] at h ⊢; omega)
+      (by simp only [chunksPerSide, chunkCount] at h ⊢; omega)
+      (Nat.le_refl _) h.2.2 hb
+      x.val.toInt.toNat y.val.toInt.toNat
+      (by unfold boardWidth; omega) (by unfold boardHeight; omega) hother
+  · rfl
+
+/-- **End-to-end canvas snapshot faithfulness**: for any `CanvasSnapshot` with unique `chunk_id`s
+containing `ch` for `(x, y)` (such as `loadCanvas` after `placePixel`), `materializeCanvas snap`
+returns `ch.pixels.data[localOffsetOf x y]?` at row-major index `y * 512 + x`. -/
+theorem materializeCanvas_of_unique_chunk (snap : CanvasSnapshot) (ch : ChunkRow) (x y : Coord)
+    (hmem : ch ∈ snap.chunks)
+    (huniq : ∀ c ∈ snap.chunks, c.chunk_id = ch.chunk_id → c = ch)
+    (hcid : ch.chunk_id = chunkIdOf x y)
+    (hsz : ch.pixels.size = chunkBytes) :
+    (materializeCanvas snap).data[y.val.toInt.toNat * boardWidth + x.val.toInt.toNat]? =
+      ch.pixels.data[localOffsetOf x y]? := by
+  unfold materializeCanvas
+  have hfold : ∀ (cs : List ChunkRow) (acc : ByteArray),
+      acc.size = boardWidth * boardHeight →
+      ch ∈ cs →
+      (∀ c ∈ cs, c.chunk_id = ch.chunk_id → c = ch) →
+      (cs.foldl blitChunk acc).data[y.val.toInt.toNat * boardWidth + x.val.toInt.toNat]? =
+        ch.pixels.data[localOffsetOf x y]? := by
+    intro cs
+    induction cs with
+    | nil => intro _ _ h; cases h
+    | cons c rest ih =>
+      intro acc hacc hmem' huniq'
+      simp only [List.foldl_cons]
+      have hacc' : (blitChunk acc c).size = boardWidth * boardHeight := blitChunk_size acc c hacc
+      rcases List.mem_cons.mp hmem' with rfl | hrest
+      · -- `c = ch`: blit `ch` now; every element of `rest` either equals `ch` or has a different `chunk_id`.
+        have htail : ∀ (rs : List ChunkRow) (b : ByteArray),
+            b.size = boardWidth * boardHeight →
+            b.data[y.val.toInt.toNat * boardWidth + x.val.toInt.toNat]? = ch.pixels.data[localOffsetOf x y]? →
+            (∀ r ∈ rs, r.chunk_id = ch.chunk_id → r = ch) →
+            (rs.foldl blitChunk b).data[y.val.toInt.toNat * boardWidth + x.val.toInt.toNat]? =
+              ch.pixels.data[localOffsetOf x y]? := by
+          intro rs
+          induction rs with
+          | nil => intro b _ hb _; exact hb
+          | cons r rs' ihr =>
+            intro b hb hval hru
+            simp only [List.foldl_cons]
+            refine ihr (blitChunk b r) (blitChunk_size b r hb) ?_ (fun z hz => hru z (List.mem_cons_of_mem _ hz))
+            by_cases hrc : r.chunk_id = ch.chunk_id
+            · have hreq : r = ch := hru r List.mem_cons_self hrc
+              rw [hreq]
+              exact materializeCanvas_at b ch x y hb hcid hsz
+            · rw [blitChunk_preserves_other b r x y hb (by rw [← hcid]; exact hrc)]
+              exact hval
+        exact htail rest (blitChunk acc ch) hacc'
+          (materializeCanvas_at acc ch x y hacc hcid hsz)
+          (fun r hr => huniq' r (List.mem_cons_of_mem _ hr))
+      · exact ih (blitChunk acc c) hacc' hrest (fun r hr => huniq' r (List.mem_cons_of_mem _ hr))
+  refine hfold snap.chunks emptyBoardBytes ?_ hmem huniq
+  change (Array.replicate (boardWidth * boardHeight) (0 : UInt8)).size = boardWidth * boardHeight
+  exact Array.size_replicate
 
 end PixelPage
