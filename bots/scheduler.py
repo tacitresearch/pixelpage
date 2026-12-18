@@ -1,88 +1,94 @@
-"""Each painter chooses a project, draws it, then defends it for a fixed time."""
+"""Shared, one-pass mural work and generation budgets."""
 import random
 from collections import deque
+from dataclasses import dataclass
 
 
-class Person:
-    def __init__(self, sample, defense=180):
-        self.sample = sample
-        self.defense = defense
-        self.drawing = []
-        self.defend_until = None
+@dataclass(frozen=True)
+class Profile:
+    theme: str
+    style: str
+    size: int
+    place: str
+    accents: tuple[int, int]
+    initiate: float
 
-    def choose(self, now, matches):
-        if not self.drawing or (self.defend_until is not None and now >= self.defend_until):
-            self.drawing = self.sample(self.drawing)
-            self.defend_until = None
-        return self.inspect(now, matches)
 
-    def inspect(self, now, matches):
-        # Build and repair are the same operation. Damage never extends the deadline.
-        for pixel in self.drawing:
-            if not matches(pixel):
-                return pixel
-        if self.drawing and self.defend_until is None:
-            self.defend_until = now + self.defense
-        return None
+@dataclass(eq=False)
+class Project:
+    key: int
+    theme: str
+    work: dict
 
 
 class Gallery:
-    """Keep a shared catalog of starter pieces and generated artwork for people to join."""
+    """Hand out each planned pixel once. Only unacknowledged work can retry."""
 
-    def __init__(self, board, width, doodle):
+    def __init__(self, board, width):
         self.board = board
         self.width = width
-        self.doodle = doodle
-        self.colors = {}
-        self.sections = deque()
-        self.claims = {}
+        self.projects = []
+        self.members = {}
+        self.assigned = {}
 
-    def set_layers(self, layers):
-        self.colors = {(x, y): c for layer in layers for x, y, c in layer.pixels}
-        # A single artist can finish a small section of a collaborative drawing.
-        tiles = {}
-        for (x, y), c in self.colors.items():
-            tiles.setdefault((x // 8, y // 8), []).append((x, y, c))
-        for point, color in self.colors.items():
-            if point in self.claims and self.claims[point][0] != color:
-                del self.claims[point]  # a new mural supersedes an older drawing here
-        self.sections = list(tiles.values())
-        random.shuffle(self.sections)
-        self.sections = deque(self.sections)
+    def add(self, pixels, snapshot, key=0, theme=""):
+        # A later plan must not undo edits made while the model was working.
+        occupied = self.occupied()
+        work = {}
+        for x, y, color in pixels:
+            i = y * self.width + x
+            if (x, y) not in occupied and self.board[i] == snapshot[i] != color:
+                work[x, y] = (color, snapshot[i])
+        if work:
+            self.projects.append(Project(key, theme, work))
+        return len(work)
 
-    def matches(self, pixel):
-        x, y, c = pixel
-        return self.colors.get((x, y), c) != c or self.board[y * self.width + x] == c
+    def occupied(self):
+        return {point for project in self.projects for point in project.work} | {
+            (x, y) for x, y, _, _ in self.assigned.values()
+        }
 
-    def sample(self, previous):
-        for x, y, _ in previous:
-            if (x, y) in self.claims and self.claims[x, y][1] is previous:
-                del self.claims[x, y]
-        for _ in range(min(8, len(self.sections))):
-            tile = self.sections[0]
-            self.sections.rotate()
-            drawing = [p for p in tile if p[:2] not in self.claims]
-            if any(not self.matches(p) for p in drawing):
-                break
-        else:
-            drawing = self.doodle(self)
-        for x, y, c in drawing:
-            self.claims[x, y] = (c, drawing)
-        return drawing
+    def choose(self, index, profile=None):
+        while True:
+            if index not in self.assigned:
+                if not self.projects:
+                    return None
+                project = self.members.get(index)
+                if project not in self.projects:
+                    favorites = [p for p in self.projects if profile and p.theme == profile.theme]
+                    project = random.choice(favorites or self.projects)
+                    self.members[index] = project
+                work = project.work
+                (x, y), (color, original) = work.popitem()
+                if not work:
+                    self.projects.remove(project)
+                self.assigned[index] = (x, y, color, original)
+            x, y, color, original = self.assigned[index]
+            if self.board[y * self.width + x] == original:
+                return x, y, color
+            del self.assigned[index]
+
+    def placed(self, index):
+        del self.assigned[index]
 
 
 class Budget:
     """Reserve before starting a job. Refill short bursts while enforcing both rolling caps."""
 
-    def __init__(self, hourly, daily):
+    def __init__(self, hourly, daily, library=None):
         self.hourly, self.daily = hourly, daily
-        self.starts = deque()
+        self.library = library
+        self.starts = None
         self.credits = 2
         self.last = None
 
     def reserve(self, now):
         if min(self.hourly, self.daily) <= 0:
             return False
+        if self.starts is None:
+            self.starts = deque(self.library.starts(now) if self.library else ())
+            if self.starts:
+                self.credits, self.last = 0, self.starts[-1]
         while self.starts and now - self.starts[0] >= 86400:
             self.starts.popleft()
         if self.last is not None:
@@ -92,6 +98,8 @@ class Budget:
             return False
         if len(self.starts) >= self.hourly and now - self.starts[-self.hourly] < 3600:
             return False
+        if self.library:
+            self.library.reserve(now)
         self.starts.append(now)
         self.credits -= 1
         return True

@@ -19,7 +19,8 @@ from weakref import WeakSet
 import aiohttp
 from participants import Admissions, Results, participant
 from PIL import Image, ImageDraw
-from scheduler import Budget, Gallery, Person
+from art_library import CLEAR, Library, encode, remix, reserve_seed
+from scheduler import Budget, Gallery, Profile
 from yarl import URL
 
 BOARD_W = 512
@@ -183,41 +184,7 @@ class Faction:
     w: int
     h: int
     pixels: list[tuple[int, int, int]]  # absolute (x, y, color)
-
-
-def make_banner(name: str, text: str, x0: int, y0: int, bg: int, fg: int, border: int = 4, scale: int = 2) -> Faction:
-    pad_x = 4 * scale
-    pad_y = 3 * scale
-    char_w = 6 * scale
-    w = pad_x * 2 + len(text) * char_w - scale
-    h = pad_y * 2 + 7 * scale
-    grid = [[bg for _ in range(w)] for _ in range(h)]
-    # Outer black frame + inner subtle accent
-    for x in range(w):
-        grid[0][x] = border
-        grid[h - 1][x] = border
-    for y in range(h):
-        grid[y][0] = border
-        grid[y][w - 1] = border
-    for x, y, _ in draw_tag(text, fg):
-        for dy in range(scale):
-            for dx in range(scale):
-                px, py = pad_x + x * scale + dx, pad_y + y * scale + dy
-                grid[py + 1][px + 1] = 4
-                grid[py][px] = fg
-    pixels = [((x0 + x) % BOARD_W, (y0 + y) % BOARD_H, grid[y][x]) for y in range(h) for x in range(w)]
-    return Faction(name=name, x0=x0, y0=y0, w=w, h=h, pixels=pixels)
-
-
-def build_starter_factions() -> list[Faction]:
-    stripes = [6, 7, 9, 12, 18, 23]
-    ribbon = [(x, y + 244, 4 if x in (0, 511) or y in (0, 15) else stripes[y * 6 // 16])
-              for y in range(16) for x in range(512)]
-    return [
-        Faction("Pride-Ribbon", 0, 244, 512, 16, ribbon),
-        make_banner("LEAN 4", "LEAN 4", 190, 212, bg=17, fg=0, scale=3),
-        make_banner("LANES", "LANES", 206, 254, bg=4, fg=19, scale=2),
-    ]
+    bitmap: bytes = b""
 
 
 def _openai_json_post(api_key: str, url: str, body: dict, timeout: float = 90.0) -> dict:
@@ -239,19 +206,19 @@ def _openai_json_post(api_key: str, url: str, body: dict, timeout: float = 90.0)
 
 
 # Base weights. Recent repeats and physical constraints change the realized mix.
-PLACES = {"empty": 20, "near": 20, "noise": 15, "over": 12, "gap": 10,
+PLACES = {"empty": 10, "near": 20, "noise": 25, "over": 12, "gap": 10,
           "behind": 8, "edge": 5, "connect": 5, "random": 5}
 THEMES = {
     "goofy doodles, smileys and silly little guys": 10, "tags and inside jokes": 10,
     "programming languages, mascots and developer culture": 8, "video games": 8,
     "anime and manga": 7, "internet memes and obscure references": 7,
-    "countries, flags and national symbols": 7, "movies and television": 6,
-    "history, Rome and other civilizations across eras": 6, "animals and nature": 5,
+    "countries, flags and national symbols": 2, "movies and television": 6,
+    "history, Rome and other civilizations across eras": 6, "animals and nature": 7,
     "AI Twitter, Lean and simulator lore": 5, "fantasy and mythology": 5,
     "pop culture and music": 4, "space and science": 3, "food and everyday objects": 3,
-    "abstract geometry and patterns": 3, "architecture and landmarks": 2, "sports": 1,
+    "abstract geometry and patterns": 3, "architecture and landmarks": 5, "sports": 1,
 }
-SIZES = {"micro": 15, "tiny": 20, "small": 30, "medium": 22, "large": 10, "massive": 3}
+SIZES = {"micro": 1, "tiny": 4, "small": 10, "medium": 25, "large": 40, "massive": 20}
 SPANS = {"micro": (3, 8), "tiny": (9, 16), "small": (17, 32),
          "medium": (33, 56), "large": (57, 88), "massive": (89, 128)}
 SKILLS = {"endearingly bad, crooked and uneven": 12, "casual amateur": 25,
@@ -266,13 +233,13 @@ INTERACTIONS = {
     "complement": {"near": 7, "behind": 5, "gap": 3},
     "signature": {"over": 4, "near": 2, "noise": 2},
     "add accessories": {"near": 4, "behind": 2, "gap": 1},
-    "rainbow vandal": {"over": 5},
+    "rainbow vandal": {"over": 2},
     "expand a pattern or civilization": {"near": 3, "gap": 1, "connect": 1},
     "territorial rivalry": {"noise": 4},
     "link two works": {"connect": 3},
     "repair or improve": {"over": 3},
 }
-ACTIONS = {"independent": 40, "visual joke": 10,
+ACTIONS = {"independent": 43, "visual joke": 10,
            **{action: sum(weights.values()) for action, weights in INTERACTIONS.items()}}
 FREE_PLACES = {place: weight - sum(group.get(place, 0) for group in INTERACTIONS.values())
                for place, weight in PLACES.items()}
@@ -434,49 +401,6 @@ def draw_tag(text: str, color: int) -> list[tuple[int, int, int]]:
             for y, row in enumerate(FONT_5X7[ch]) for x, cell in enumerate(row) if cell == "X"]
 
 
-# Cheap individual projects are always available between collaborative murals.
-# Each row is a bitmap. A mirrored random silhouette gives each alien a different face.
-ICONS = (
-    (14, 17, 21, 17, 27, 14),          # smiley
-    (54, 63, 63, 30, 12),              # heart
-    (4, 14, 31, 14, 4),                # sparkle
-    (2, 6, 12, 31, 6, 12, 8),         # lightning
-    (14, 31, 21, 31, 14, 10),          # skull
-    (17, 27, 31, 21, 31, 14),          # cat
-)
-
-
-def doodle(gallery):
-    """Sample a small motif, then look for a spot clear of active projects."""
-    ink, accent = random.sample(range(4, 32), 2)
-    kind = random.randrange(6)
-    if kind == 0:
-        pixels = draw_tag(random.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), ink)
-    elif kind == 1:
-        pixels = [(x, y, c) for x in range(9) for y, c in enumerate((6, 7, 9, 12, 18, 23))]
-    elif kind == 2:
-        colors = random.choice(((17, 0, 6), (4, 6, 9), (11, 0, 6), (6, 0, 17), (17, 9, 6)))
-        vertical = colors in ((17, 0, 6), (11, 0, 6))
-        pixels = [(x, y, colors[x // 3 if vertical else y // 2]) for y in range(6) for x in range(9)]
-    else:
-        rows = random.choice(ICONS)
-        if kind == 3:
-            rows = [sum((1 << x) | (1 << (6-x)) for x in range(3) if random.getrandbits(1)) | 8
-                    for _ in range(7)]
-        pixels = [(x, y, accent if y == 2 else ink)
-                  for y, row in enumerate(rows) for x in range(7) if row & (1 << x)]
-    best = []
-    for _ in range(16):
-        x0, y0 = random.randrange(BOARD_W - 8), random.randrange(BOARD_H - 6)
-        candidate = [(x0+x, y0+y, c) for x, y, c in pixels
-                     if (x0+x, y0+y) not in gallery.colors and (x0+x, y0+y) not in gallery.claims]
-        if len(candidate) > len(best) and any(not gallery.matches(p) for p in candidate):
-            best = candidate
-            if len(best) == len(pixels):
-                break
-    return best
-
-
 PROTECTED = {"behind", "near", "gap", "connect", "empty"}
 
 
@@ -555,7 +479,7 @@ def generate_ai_mural_sync(
                            "Invent a short joke or sign your handle, e.g. ASTRO WAS HERE.")
         elif w <= 16:
             instruction = (f"Return grid: {h} strings of exactly {w} pixels per row. "
-                           f"Use {PALETTE_LEGEND}. Include a fallback image prompt.")
+                           f"Use {PALETTE_LEGEND}. Use only these characters.")
         else:
             instruction = ("Return prompt: describe the artwork for a pixel artist. "
                            "Return mode: cutout for transparent art or scene for a full rectangle. "
@@ -580,19 +504,26 @@ def generate_ai_mural_sync(
              ]}]}, timeout=45.0)
         spec = json.loads(response["choices"][0]["message"]["content"])
         name = str(spec.get("name", artist.handle))[:40]
-        rel_pixels = []
         if tag:
-            text = str(spec.get("tag", ""))
-            name = "".join(c for c in text.upper() if c in FONT_5X7)[:(w+1)//6].strip() or "!"
+            text = spec.get("tag")
+            if not isinstance(text, str):
+                return None
+            name = "".join(c for c in text.upper() if c in FONT_5X7)[:(w+1)//6].strip()
+            if not name:
+                return None
             w = 6 * len(name) - 1
             tier_name = next(key for key, (_, high) in SPANS.items() if high >= w)
             rel_pixels = draw_tag(name, random.choice((4, 6, 17, 23, 26)))
-        elif w <= 16 and isinstance(spec.get("grid"), list):
+        elif w <= 16:
+            if not isinstance(spec.get("grid"), list):
+                return None
             rel_pixels, _, _ = _parse_native_pixel_grid(spec["grid"], w, h)
-        if not rel_pixels:
+        else:
             if spec.get("mode") == "scene" and place in ("empty", "random", "edge", "noise"):
                 mode = "scene"
-            prompt = str(spec.get("prompt") or name)
+            prompt = spec.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                return None
             background = "transparent" if mode == "cutout" else "opaque"
             img_resp = _openai_json_post(
                 api_key, "https://api.openai.com/v1/images/generations",
@@ -623,9 +554,90 @@ def generate_ai_mural_sync(
     if not any(board_snapshot[y * BOARD_W + x] != c for x, y, c in abs_pixels):
         return None
 
-    fac = Faction(f"AI:{name}", x0, y0, w, h, abs_pixels)
+    fac = Faction(f"AI:{name}", x0, y0, w, h, abs_pixels, encode(w, h, rel_pixels))
     meta = f"{role} | {direction} | {place}/{tier_name}/{mode} | {len(abs_pixels)}px"
     return fac, meta, Artwork(artist, name, x0, y0, w, h, len(abs_pixels))
+
+
+def profile(index):
+    # Stable across reconnects and restarts, independent of task scheduling.
+    rng = random.Random(index)
+    def trait(weights):
+        return rng.choices(list(weights), list(weights.values()))[0]
+    return Profile(trait(THEMES), trait(STYLES), rng.randint(*SPANS[trait(SIZES)]),
+                   trait(PLACES), tuple(rng.sample(range(5, 32), 2)), rng.random())
+
+
+def position_copy(row, painter, snapshot, occupied):
+    image = remix(row, painter)
+    w, h = image.size
+    board = Image.frombytes("L", (BOARD_W, BOARD_H), snapshot)
+    x, y = choose_position(board, painter.place, w, h)
+    pixels = [(x + i % w, y + i // w, c) for i, c in enumerate(image.tobytes()) if c != CLEAR]
+    visible = [(u, v, c) for u, v, c in pixels if (u, v) not in occupied
+               and (painter.place not in PROTECTED or not snapshot[v * BOARD_W + u])]
+    return visible if len(visible) >= .85 * len(pixels) else []
+
+
+def make_seed(key, attempt, recent):
+    painter = profile(attempt)
+    style = painter.style
+    artist = Artist(f"Artist{attempt}", painter.theme, pick(SKILLS), style, "independent", pick(PALETTES))
+    side = random.choice((24, 32, 36, 40, 48))
+    prompt = (
+        f"Draw one original {side}x{side} pixel art sprite. Theme: {artist.theme}. "
+        f"Style: {style}, {artist.palette}. Variation {attempt}. Invent a distinctive specific "
+        "subject with personality, a clear silhouette, highlights, shadows and a strong outline. "
+        "Use the whole grid. Avoid plain flags, text, generic icons and repeated patterns. "
+        f"Avoid these recent subjects: {recent}. Return JSON with a short name and grid, "
+        f"an array of {side} equal width strings of {side} characters. {PALETTE_LEGEND}."
+    )
+    if len(prompt.encode()) > 3000:
+        raise ValueError("seed prompt too large")
+    result = _openai_json_post(key, "https://api.openai.com/v1/chat/completions",
+        {"model": "gpt-6-luna", "max_completion_tokens": 8192,
+         "response_format": {"type": "json_object"},
+         "messages": [{"role": "user", "content": prompt}]}, timeout=120)
+    spec = json.loads(result["choices"][0]["message"]["content"])
+    rows = spec.get("grid")
+    name = spec.get("name")
+    if not isinstance(rows, list) or not isinstance(name, str) or not name.strip():
+        return None
+    pixels, w, h = _parse_native_pixel_grid(rows, 64, 64)
+    if min(w, h) < 18 or len(pixels) < w * h // 5 or len({c for _, _, c in pixels}) < 4:
+        return None
+    # Keep crisp edges. A source grid can be drawn at several integer scales.
+    scale = max(1, min(128 // max(w, h), round(painter.size / max(w, h))))
+    im = Image.frombytes("L", (w, h), encode(w, h, pixels))
+    im = im.resize((w * scale, h * scale), Image.Resampling.NEAREST)
+    return Artwork(artist, name.strip()[:40], 0, 0, *im.size, len(pixels) * scale**2), im.tobytes()
+
+
+async def populate(library, key, target):
+    failures = 0
+    while key and target > 0:
+        batch = reserve_seed(library.db, target)
+        if not batch:
+            print(f"[seed] stopped library={library.count()}", flush=True)
+            return
+        recent = [r[0] for r in library.db.execute("SELECT subject FROM art ORDER BY id DESC LIMIT 12")]
+        results = await asyncio.gather(*(asyncio.to_thread(make_seed, key, n, recent) for n in batch),
+                                       return_exceptions=True)
+        successes = 0
+        for attempt, result in zip(batch, results):
+            if isinstance(result, Exception):
+                print(f"[seed] attempt={attempt} failed: {result}", flush=True)
+            elif result:
+                entry, bitmap = result
+                if library.save(entry, bitmap, 0, attempt):
+                    successes += 1
+                    print(f"[seed] attempt={attempt} library={library.count()} size={entry.w}x{entry.h} "
+                          f"ink={entry.pixels} subject={entry.subject!r}", flush=True)
+        failures = 0 if successes else failures + 1
+        if failures >= 3:
+            print("[seed] paused after three unsuccessful batches", flush=True)
+            return
+        await asyncio.sleep(2 ** failures)
 
 
 class BotSockets:
@@ -723,17 +735,21 @@ async def run():
     max_ai_per_day = int(os.environ.get("MAX_AI_MURALS_PER_DAY", "180"))
     max_ai_active = int(os.environ.get("MAX_AI_MURALS_ACTIVE", "18"))
     url = URL(target_url)
-    defense = float(os.environ.get("BOT_DEFENSE_S", "180"))
-    if min(target_bots, ramp, cooldown_s, defense) < 0:
+    if min(target_bots, ramp, cooldown_s) < 0:
         raise ValueError("Negative population, ramp or cooldown")
     sockets = BotSockets()
     ready = asyncio.Event()
     board = bytearray(BOARD_W * BOARD_H)
-    starters = build_starter_factions()
-    murals: list[Faction] = []
-    gallery = Gallery(board, BOARD_W, doodle)
-    gallery.set_layers(starters)
-    people = [Person(gallery.sample, defense) for _ in range(target_bots)]
+    gallery = Gallery(board, BOARD_W)
+    painters = [profile(i) for i in range(target_bots)]
+    path = os.environ.get("ART_LIBRARY_PATH", "art.db")
+    seed_target = int(os.environ.get("ART_SEED_TARGET", "0"))
+    directory = os.path.dirname(path)
+    if seed_target and (not os.path.isabs(path) or not (
+            os.path.ismount(directory) or os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") == directory)):
+        raise RuntimeError("Seed batch requires a persistent volume at the library directory")
+    library = Library(path)
+    nominations = asyncio.Queue(maxsize=1)
     results = Results()
 
     stop_ev = asyncio.Event()
@@ -751,12 +767,12 @@ async def run():
         "ai_generated": 0,
         "ai_errors": 0,
     }
-    budget = Budget(max_ai_per_hour, max_ai_per_day)
+    budget = Budget(max_ai_per_hour, max_ai_per_day, library)
     history: list[Artwork] = []
 
     print(
         f"[rplace_bots] starting: target={target_url} participants={target_bots} ramp={ramp}s "
-        f"murals={len(murals)} openai={'ENABLED' if openai_key else 'disabled'} always_on={always_on}",
+        f"murals={len(gallery.projects)} openai={'ENABLED' if openai_key else 'disabled'} always_on={always_on}",
         flush=True,
     )
 
@@ -766,13 +782,13 @@ async def run():
             return
         while True:
             await ready.wait()
-            if not budget.reserve(time.monotonic()):
+            if len(gallery.projects) >= max_ai_active or not budget.reserve(time.time()):
                 await asyncio.sleep(1)
                 continue
             try:
                 snapshot = bytes(board)
                 result = await asyncio.to_thread(
-                    generate_ai_mural_sync, openai_key, history.copy(), set(gallery.colors),
+                    generate_ai_mural_sync, openai_key, history.copy(), gallery.occupied(),
                     snapshot, openai_text_model, openai_image_model,
                 )
             except Exception as exc:
@@ -784,27 +800,47 @@ async def run():
                 print("[ai_director] skipped: no suitable space or visible change")
                 continue
             mural, meta, entry = result
-            # Leave intervening edits alone, even for a deliberate overlay.
-            mural.pixels = [(x, y, c) for x, y, c in mural.pixels
-                            if board[y * BOARD_W + x] == snapshot[y * BOARD_W + x]]
-            if not mural.pixels:
+            art_id = library.save(entry, mural.bitmap, time.time())
+            if not art_id or not gallery.add(mural.pixels, snapshot, art_id, entry.artist.theme):
                 continue
             history.append(entry)
             del history[:-32]
             state["ai_generated"] += 1
-            murals.append(mural)
-            del murals[:-max_ai_active]
-            gallery.set_layers(starters + murals)
             print(f"[ai_director] spawned {mural.name} at {mural.x0},{mural.y0} "
                   f"[{meta}]", flush=True)
 
-    async def simulate(client, index, person, admissions):
+    reused = 0
+
+    async def reuse_loop():
+        nonlocal reused
+        while True:
+            await ready.wait()
+            index = await nominations.get()
+            painter = painters[index]
+            if ready.is_set() and len(gallery.projects) < max_ai_active:
+                row = library.pick(painter, time.time(), {p.key for p in gallery.projects})
+                if row:
+                    snapshot = bytes(board)
+                    pixels = await asyncio.to_thread(position_copy, row, painter, snapshot, gallery.occupied())
+                    if ready.is_set() and len(gallery.projects) < max_ai_active and pixels:
+                        if gallery.add(pixels, snapshot, row["id"], row["theme"]):
+                            library.used(row["id"], time.time())
+                            reused += 1
+                            gallery.members[index] = gallery.projects[-1]
+            await asyncio.sleep(.5)
+
+    async def simulate(client, index, admissions):
+        painter = painters[index]
         def choose():
             if ready.is_set():
-                return person.choose(time.monotonic(), gallery.matches)
+                if (nominations.empty() and len(gallery.projects) < max_ai_active
+                        and index not in gallery.assigned and gallery.members.get(index) not in gallery.projects
+                        and random.random() < painter.initiate):
+                    nominations.put_nowait(index)
+                return gallery.choose(index, painter)
             return None
 
-        await participant(client, index, 0, cooldown_s, choose, results, admissions)
+        await participant(client, index, 0, cooldown_s, choose, results, admissions, gallery.placed)
 
     async def paint():
         # The participant population bounds requests: each has one stream and
@@ -817,8 +853,8 @@ async def run():
                 workers.create_task(mirror(client, board, ready))
                 await ready.wait()
                 admissions = Admissions(ramp / target_bots)
-                for index, person in enumerate(people):
-                    workers.create_task(simulate(client, index, person, admissions))
+                for index in range(target_bots):
+                    workers.create_task(simulate(client, index, admissions))
 
     painting = None
 
@@ -847,17 +883,21 @@ async def run():
                 last_log = now
                 print(
                     f"[rplace_bots] humans={state['real_humans']} capacity={state['active_bots']} "
-                    f"murals={len(murals)} ai={state['ai_generated']} (err={state['ai_errors']}) "
-                    f"sockets={len(sockets)} live={ready.is_set()} defending={sum(p.defend_until is not None for p in people)} "
+                    f"library={library.count()} reused={reused} murals={len(gallery.projects)} ai={state['ai_generated']} (err={state['ai_errors']}) "
+                    f"sockets={len(sockets)} live={ready.is_set()} assigned={len(gallery.assigned)} "
                     f"clients={results.report()}",
                     flush=True,
                 )
             await asyncio.sleep(2)
 
     async with asyncio.TaskGroup() as group:
+        seed = group.create_task(populate(library, openai_key, seed_target))
+        reuse = group.create_task(reuse_loop())
         director = group.create_task(ai_director_loop())
         monitor = group.create_task(monitor_loop(group))
         await stop_ev.wait()
+        seed.cancel()
+        reuse.cancel()
         director.cancel()
         monitor.cancel()
         if painting:

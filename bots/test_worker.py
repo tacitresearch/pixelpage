@@ -142,7 +142,12 @@ class Worker(unittest.IsolatedAsyncioTestCase):
                    "BOT_RAMP_S": "0.2", "BOT_IDLE_GRACE_S": "0", "BOT_COOLDOWN_S": "0.01"}
             loop = asyncio.get_running_loop()
             addresses = [(0, 0, 0, "", (ip, server.port)) for ip in ("::1", "127.0.0.1")]
+            env["OPENAI_API_KEY"] = "test"
+            env["ART_LIBRARY_PATH"] = ":memory:"
+            mural = bots.Faction("test", 0, 0, 12, 1, [(x, 0, 3) for x in range(12)], bytes([3])*12)
+            entry = bots.Artwork(bots.Artist("test", "nature", "", "", "", ""), "test", 0, 0, 12, 1)
             with (patch.dict(os.environ, env, clear=True),
+                  patch.object(bots, "generate_ai_mural_sync", return_value=(mural, "", entry)),
                   patch.object(loop, "add_signal_handler"),
                   patch.object(loop, "getaddrinfo", return_value=addresses)):
                 worker = asyncio.create_task(bots.run())

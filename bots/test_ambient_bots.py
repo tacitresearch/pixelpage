@@ -22,7 +22,7 @@ class Artists(unittest.TestCase):
         for weights in (bots.PLACES, bots.SIZES, bots.THEMES, bots.ACTIONS, bots.STYLES, bots.SKILLS):
             self.assertEqual(sum(weights.values()), 100)
         self.assertEqual(bots.cast_artist([], False)[1], "new")
-        self.assertEqual(sum(bots.FREE_PLACES.values()), 50)
+        self.assertEqual(sum(bots.FREE_PLACES.values()), 53)
         self.assertGreaterEqual(min(bots.FREE_PLACES.values()), 0)
         roles, places = [], []
         history = [self.last]
@@ -42,6 +42,20 @@ class Artists(unittest.TestCase):
             self.assertAlmostEqual(places.count(place)/len(places), bots.PLACES[place]/100, delta=.02)
         self.assertLess(sum(bots.pick({"a": 1, "b": 1}, ["a"]*8) == "a"
                             for _ in range(1000)), 160)
+
+    def test_most_plans_have_room_for_detail(self):
+        self.assertEqual(sum(bots.SIZES[k] for k in ("micro", "tiny")), 5)
+        self.assertGreaterEqual(bots.SIZES["large"] + bots.SIZES["massive"], 60)
+        self.assertEqual(bots.THEMES["countries, flags and national symbols"], 2)
+
+    def test_empty_plans_do_not_generate_substitutes(self):
+        for tier in ("tiny", "large"):
+            for spec in ({}, {"grid": ["..."]}):
+                with patch.object(bots, "cast_artist", return_value=(self.artist, "new", "random", tier)), \
+                     patch.object(bots, "_openai_json_post", return_value={
+                         "choices": [{"message": {"content": json.dumps(spec)}}]}) as post:
+                    self.assertIsNone(bots.generate_ai_mural_sync("", [self.last], set(), self.board.tobytes()))
+                    post.assert_called_once()
 
     def test_locations(self):
         self.board.paste(4, (0, 0, 128, 128))
