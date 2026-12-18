@@ -84,6 +84,32 @@ async def exercise(origin):
         print(f"All 262144 bytes match on three streams after {high} → {low} and reconnect")
 
 
+async def slow_canvas(origin, db):
+    """Keep one refresh pending past the old one-second waiter expiry."""
+    with subprocess.Popen(["psql", "-XAtq", "-v", "ON_ERROR_STOP=1", db],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as lock:
+        try:
+            lock.stdin.write("BEGIN; LOCK TABLE pixels IN ACCESS EXCLUSIVE MODE; SELECT 1;\n")
+            lock.stdin.flush()
+            if await asyncio.wait_for(asyncio.to_thread(lock.stdout.readline), 5) != "1\n":
+                raise RuntimeError("could not lock disposable board")
+            async with aiohttp.ClientSession(base_url=origin, raise_for_status=True) as client:
+                async def read():
+                    async with client.get("/api/canvas") as response:
+                        if await response.read() != bytes(512 * 512):
+                            raise AssertionError("unexpected initial board")
+
+                async with asyncio.TaskGroup() as readers:
+                    for _ in range(32):
+                        readers.create_task(read())
+                    await asyncio.sleep(1.4)
+                    lock.stdin.write("COMMIT;\n")
+                    lock.stdin.flush()
+            print("All 32 readers received the full board after a slow refresh")
+        finally:
+            lock.stdin.close()
+
+
 async def main():
     host, port = os.environ["LANES_POSTGRES"].rsplit(":", 1)
     if host != "127.0.0.1" or not port.isdecimal():
@@ -111,6 +137,7 @@ async def main():
                 await asyncio.sleep(.1)
             else:
                 raise RuntimeError("server exited during startup")
+        await slow_canvas(origin, db)
         await exercise(origin)
     finally:
         server.terminate()
