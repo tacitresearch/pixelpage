@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pixelpage artists share a board plan. Each painter runs its own live client."""
+"""Pixelpage artists paint independently. Each painter runs its own live client."""
 
 import asyncio
 import base64
@@ -645,7 +645,7 @@ def profile(index):
     def trait(weights):
         return rng.choices(list(weights), list(weights.values()))[0]
     return Profile(trait(THEMES), trait(STYLES), rng.randint(*SPANS[trait(SIZES)]),
-                   trait(PLACES), tuple(rng.sample(range(5, 32), 2)), rng.random())
+                   trait(PLACES), tuple(rng.sample(range(5, 32), 2)))
 
 
 def position_copy(row, painter, snapshot, occupied):
@@ -818,7 +818,7 @@ async def run():
     always_on = os.environ.get("BOT_ALWAYS_ON", "0") == "1"
     max_ai_per_hour = int(os.environ.get("MAX_AI_MURALS_PER_HOUR", "36"))
     max_ai_per_day = int(os.environ.get("MAX_AI_MURALS_PER_DAY", "180"))
-    max_ai_active = int(os.environ.get("MAX_AI_MURALS_ACTIVE", "18"))
+    max_queued = int(os.environ.get("MAX_AI_MURALS_ACTIVE", "18"))
     url = URL(target_url)
     if min(target_bots, ramp, cooldown_s) < 0:
         raise ValueError("Negative population, ramp or cooldown")
@@ -857,17 +857,17 @@ async def run():
 
     print(
         f"[rplace_bots] starting: target={target_url} participants={target_bots} ramp={ramp}s "
-        f"murals={len(gallery.projects)} openai={'ENABLED' if openai_key else 'disabled'} always_on={always_on}",
+        f"queued={len(gallery.waiting)} openai={'ENABLED' if openai_key else 'disabled'} always_on={always_on}",
         flush=True,
     )
 
     async def ai_director_loop():
         """When OPENAI_API_KEY is set and humans are watching, invent and drop fresh pixel-art murals."""
-        if not openai_key or max_ai_active <= 0:
+        if not openai_key or max_queued <= 0:
             return
         while True:
             await ready.wait()
-            if len(gallery.projects) >= max_ai_active or not budget.reserve(time.time()):
+            if len(gallery.waiting) >= max_queued or not budget.reserve(time.time()):
                 await asyncio.sleep(1)
                 continue
             try:
@@ -901,29 +901,29 @@ async def run():
         while True:
             await ready.wait()
             index = await nominations.get()
+            if not ready.is_set() or index in gallery.paintings:
+                continue
             painter = painters[index]
-            if ready.is_set() and len(gallery.projects) < max_ai_active:
-                row = library.pick(painter, time.time(), {p.key for p in gallery.projects})
-                if row:
-                    snapshot = bytes(board)
-                    pixels = await asyncio.to_thread(position_copy, row, painter, snapshot, gallery.occupied())
-                    if ready.is_set() and len(gallery.projects) < max_ai_active and pixels:
-                        if gallery.add(pixels, snapshot, row["id"], row["theme"]):
-                            library.used(row["id"], time.time())
-                            reused += 1
-                            gallery.members[index] = gallery.projects[-1]
-            await asyncio.sleep(.5)
+            row = library.pick(painter, time.time(), gallery.active_keys())
+            if row is None:
+                await asyncio.sleep(.5)
+                continue
+            snapshot = bytes(board)
+            pixels = await asyncio.to_thread(position_copy, row, painter, snapshot, gallery.occupied())
+            if ready.is_set() and gallery.add(pixels, snapshot, row["id"], row["theme"], owner=index):
+                library.used(row["id"], time.time())
+                reused += 1
+            else:
+                await asyncio.sleep(.1)
 
     async def simulate(client, index, admissions):
-        painter = painters[index]
         def choose():
-            if ready.is_set():
-                if (nominations.empty() and len(gallery.projects) < max_ai_active
-                        and index not in gallery.assigned and gallery.members.get(index) not in gallery.projects
-                        and random.random() < painter.initiate):
-                    nominations.put_nowait(index)
-                return gallery.choose(index, painter)
-            return None
+            if not ready.is_set():
+                return None
+            pixel = gallery.choose(index, painters[index])
+            if pixel is None and nominations.empty() and max_queued > 0:
+                nominations.put_nowait(index)
+            return pixel
 
         await participant(client, index, 0, cooldown_s, choose, results, admissions, gallery.placed)
 
@@ -968,8 +968,8 @@ async def run():
                 last_log = now
                 print(
                     f"[rplace_bots] humans={state['real_humans']} capacity={state['active_bots']} "
-                    f"library={library.count()} reused={reused} murals={len(gallery.projects)} ai={state['ai_generated']} (err={state['ai_errors']}) "
-                    f"sockets={len(sockets)} live={ready.is_set()} assigned={len(gallery.assigned)} "
+                    f"library={library.count()} reused={reused} queued={len(gallery.waiting)} ai={state['ai_generated']} (err={state['ai_errors']}) "
+                    f"sockets={len(sockets)} live={ready.is_set()} painting={len(gallery.paintings)} "
                     f"clients={results.report()}",
                     flush=True,
                 )

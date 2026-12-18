@@ -35,6 +35,12 @@ class LibraryTests(unittest.TestCase):
         reopened.used(key, 1900)
         self.assertIsNone(self.library.pick(self.profile, 1901, set()))
 
+    def test_active_designs_do_not_hide_eligible_designs_beyond_the_first_128(self):
+        keys = [self.library.save(self.entry, bytes([i // 32, i % 32, 1, 2]), 0)
+                for i in range(129)]
+        row = self.library.pick(self.profile, 2000, set(keys[:-1]))
+        self.assertEqual(row["id"], keys[-1])
+
     def test_cached_murals_can_shrink_to_small_without_rewriting_the_source(self):
         entry = replace(self.entry, w=120, h=80)
         self.library.save(entry, bytes([4]) * 9600, 0)

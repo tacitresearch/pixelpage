@@ -1,4 +1,4 @@
-"""Shared, one-pass mural work and generation budgets."""
+"""Single-owner paintings and generation budgets."""
 import random
 from collections import deque
 from dataclasses import dataclass
@@ -11,7 +11,6 @@ class Profile:
     size: int
     place: str
     accents: tuple[int, int]
-    initiate: float
 
 
 @dataclass(eq=False)
@@ -22,54 +21,61 @@ class Project:
 
 
 class Gallery:
-    """Hand out each planned pixel once. Only unacknowledged work can retry."""
+    """Fresh designs wait for one owner. Cached designs belong to their requester."""
 
     def __init__(self, board, width):
         self.board = board
         self.width = width
-        self.projects = []
-        self.members = {}
-        self.assigned = {}
+        self.waiting = []
+        self.paintings = {}
+        self.reserved = set()
 
-    def add(self, pixels, snapshot, key=0, theme=""):
-        # A later plan must not undo edits made while the model was working.
-        occupied = self.occupied()
+    def add(self, pixels, snapshot, key=0, theme="", *, owner=None):
+        if owner is not None and owner in self.paintings:
+            return 0  # The requester claimed fresh work while placement was computed.
         work = {}
         for x, y, color in pixels:
             i = y * self.width + x
-            if (x, y) not in occupied and self.board[i] == snapshot[i] != color:
+            if (x, y) not in self.reserved and self.board[i] == snapshot[i] != color:
                 work[x, y] = (color, snapshot[i])
         if work:
-            self.projects.append(Project(key, theme, work))
+            self.reserved.update(work)
+            project = Project(key, theme, work)
+            if owner is None:
+                self.waiting.append(project)
+            else:
+                self.paintings[owner] = project
         return len(work)
 
     def occupied(self):
-        return {point for project in self.projects for point in project.work} | {
-            (x, y) for x, y, _, _ in self.assigned.values()
-        }
+        return self.reserved.copy()
+
+    def active_keys(self):
+        return {p.key for p in self.paintings.values()} | {p.key for p in self.waiting}
 
     def choose(self, index, profile=None):
-        while True:
-            if index not in self.assigned:
-                if not self.projects:
-                    return None
-                project = self.members.get(index)
-                if project not in self.projects:
-                    favorites = [p for p in self.projects if profile and p.theme == profile.theme]
-                    project = random.choice(favorites or self.projects)
-                    self.members[index] = project
-                work = project.work
-                (x, y), (color, original) = work.popitem()
-                if not work:
-                    self.projects.remove(project)
-                self.assigned[index] = (x, y, color, original)
-            x, y, color, original = self.assigned[index]
+        if index not in self.paintings and self.waiting:
+            favorites = [p for p in self.waiting if profile and p.theme == profile.theme]
+            project = random.choice(favorites or self.waiting)
+            self.waiting.remove(project)
+            self.paintings[index] = project
+
+        # Keep the same pixel reserved through retries, reconnects and idle sleep.
+        while index in self.paintings:
+            work = self.paintings[index].work
+            x, y = next(reversed(work))
+            color, original = work[x, y]
             if self.board[y * self.width + x] == original:
                 return x, y, color
-            del self.assigned[index]
+            self.placed(index)
+        return None
 
     def placed(self, index):
-        del self.assigned[index]
+        work = self.paintings[index].work
+        point, _ = work.popitem()
+        self.reserved.remove(point)
+        if not work:
+            del self.paintings[index]
 
 
 class Budget:

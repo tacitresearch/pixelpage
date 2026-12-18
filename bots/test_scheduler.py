@@ -34,21 +34,42 @@ class People(unittest.TestCase):
         self.assertIsNone(gallery.choose(0))
         self.assertFalse(gallery.occupied())
 
-    def test_large_project_finishes_once_then_everyone_waits(self):
-        board = bytearray([4]) * 512**2
-        gallery = Gallery(board, 512)
-        pixels = [(x, y, 7) for y in range(128) for x in range(128)]
-        gallery.add(pixels, bytes(board))
-        painted = set()
-        for _ in range(5):
-            for actor in range(4000):
-                pixel = gallery.choose(actor)
-                if pixel is not None:
-                    self.assertNotIn(pixel, painted)
-                    painted.add(pixel)
-                    gallery.placed(actor)
-        self.assertEqual(painted, set(pixels))
-        self.assertTrue(all(gallery.choose(i) is None for i in range(4000)))
+    def test_one_owner_even_with_4000_participants(self):
+        board = bytearray(4)
+        gallery = Gallery(board, 4)
+        gallery.add([(x, 0, 7) for x in range(4)], bytes(board), 1)
+        for x in reversed(range(4)):
+            self.assertEqual(gallery.choose(0), (x, 0, 7))
+            self.assertTrue(all(gallery.choose(i) is None for i in range(1, 4000)))
+            self.assertEqual(gallery.active_keys(), {1})
+            gallery.placed(0)
+        self.assertFalse(gallery.paintings)
+        self.assertFalse(gallery.occupied())
+        self.assertFalse(gallery.active_keys())
+
+    def test_cached_paintings_belong_to_their_requesters(self):
+        board = bytes(8000)
+        gallery = Gallery(board, 8000)
+        for i in range(4000):
+            self.assertEqual(gallery.add([(2*i, 0, 1), (2*i+1, 0, 2)], board, i, owner=i), 2)
+        for i in reversed(range(4000)):
+            self.assertEqual(gallery.choose(i), (2*i+1, 0, 2))
+            gallery.placed(i)
+        for i in range(4000):
+            self.assertEqual(gallery.choose(i), (2*i, 0, 1))
+            gallery.placed(i)
+        self.assertFalse(gallery.occupied())
+
+    def test_slow_cached_plan_cannot_replace_a_newly_claimed_painting(self):
+        board = bytes(3)
+        gallery = Gallery(board, 3)
+        gallery.add([(0, 0, 1), (1, 0, 2)], board, 1)
+        self.assertEqual(gallery.choose(7), (1, 0, 2))
+        self.assertEqual(gallery.add([(2, 0, 3)], board, 2, owner=7), 0)
+        self.assertEqual(gallery.choose(7), (1, 0, 2))
+        self.assertNotIn((2, 0), gallery.occupied())
+        gallery.placed(7)
+        self.assertEqual(gallery.choose(7), (0, 0, 1))
 
     def test_model_limits(self):
         budget = Budget(2, 3)

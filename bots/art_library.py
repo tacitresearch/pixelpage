@@ -59,10 +59,11 @@ class Library:
 
     def pick(self, profile, now, active):
         # Only score a small set of the least recently drawn pieces. Load one bitmap.
-        rows = [r for r in self.db.execute("""
+        rows = self.db.execute("""
             SELECT id,theme,style,width,height FROM art WHERE last_used <= ?
+              AND id NOT IN (SELECT value FROM json_each(?))
             ORDER BY last_used LIMIT 128
-        """, (now - REUSE_SECONDS,)) if r["id"] not in active]
+        """, (now - REUSE_SECONDS, json.dumps(list(active)))).fetchall()
         if not rows:
             return None
         def score(r):
