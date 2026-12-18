@@ -57,7 +57,7 @@ class Results:
                     statuses=dict(self.statuses), errors=dict(self.errors))
 
 
-async def participant(client, index, ramp_delay, cooldown, choose, results, admissions=None):
+async def participant(client, index, ramp_delay, cooldown, choose, results, admissions=None, placed=None):
     """Subscribe, download the shared canvas, poll stats and place pixels independently of other clients."""
     headers = {"X-Forwarded-For": identity(index)}
     await asyncio.sleep(ramp_delay)
@@ -92,6 +92,8 @@ async def participant(client, index, ramp_delay, cooldown, choose, results, admi
                                                json={"x": x, "y": y, "color": color}) as response:
                             results.statuses[response.status] += 1
                             if response.status == 200:
+                                if placed is not None:
+                                    placed(index)
                                 event = await response.json()
                                 delay = max(delay, event["cooldown_ms"] / 1000 + .25)
                                 results.writers.add(index)

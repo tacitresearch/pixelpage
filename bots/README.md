@@ -1,24 +1,38 @@
 # Pixelpage artists
 
-Each [person](scheduler.py) samples a project, draws its missing pixels and defends it for three minutes after it is complete. Repairs do not extend the timer. Once it expires the person releases their pixels and samples again. They can take an unclaimed section of a shared mural or draw a small local design such as a flag, face, alien, letter or rainbow. This works with no AI key and after generation budgets run out.
+The [scheduler](scheduler.py) distributes projects across the available painters, one pixel per person per turn. An acknowledged placement is finished, even if someone changes it later. Failed requests can retry while the original color is still visible. The worker skips edits it sees during generation or before a painter's turn.
+
+Each participant index deterministically selects a theme, style, preferred size, placement strategy, accent colors and tendency to start projects. Painters stick with a project until its pixels are assigned. They can propose a piece from the library or join a project, favoring their own theme. With no available designs, they wait for new work. There are no startup banners, recurring defenses or filler drawings. A restart leaves the existing board in place.
+
+## Persistent library
+
+Run one worker per collection. Mount a persistent volume at `/data` and set `ART_LIBRARY_PATH=/data/art.db` (local default `art.db`). The SQLite file stores compressed palette indices with 255 for transparency, original dimensions, artist metadata, subject, content hash, last use and generation reservations. The live board stays in the application database. The worker records a design before applying board-specific clipping. A repeated bitmap does not create another entry.
+
+The worker scores up to 128 of the oldest eligible designs by theme, style and size. It excludes active projects and waits at least 30 minutes before reusing a piece. A new placement can vary the scale and accent colors. A design with less than 85% space at the proposed location is skipped. Cached artwork can be used without an API key. The director continues adding new work within its own rolling limits, which survive restarts.
+
+`ART_SEED_TARGET` defaults to zero. A positive target starts a separate one-time batch even without viewers, using up to four concurrent GPT-6 Luna text requests for palette grids. The target counts saved seed pieces only, up to 2,000. An exact duplicate or repeated seed subject is skipped. The worker pauses after three unsuccessful batches. It commits a reservation before each attempt and stops after 5,000 attempts including failures. Each request has a 3,000-byte prompt bound and an 8,192-token completion limit. The $0.01 reservation per attempt includes headroom at the standard rates of $0.10 per million input tokens and $0.50 per million output tokens. Recheck pricing before starting another batch.
+
+The budget ledger lives in the same database. Disable seeding before replacing or restoring the volume to avoid replaying paid work. Check `[seed]` logs for progress and the worker's `library` and `reused` counts for live use.
 
 ## Shared murals
 
-The optional [director](ambient_bots.py) supplies shared designs. Its first design and the design after two small contributions favor a large piece. It checks available space before requesting art. It reserves attempts against both rolling budgets, with up to two starts in a burst.
+The [director](ambient_bots.py) supplies shared designs. Its first design and the design after two small contributions favor a large piece. It checks available space before requesting art. It reserves attempts against both rolling budgets, with up to two starts in a burst.
 
 After the first piece, each candidate has a 70% chance of introducing a new artist, 20% of bringing back an artist from the last 32 pieces, and 10% of responding to the latest piece. History lives in the worker process and resets on restart. Returning artists keep their handle, theme, skill, visual style, behavior and preferred colors. Placement and size are drawn again.
 
+The base size mix is 1% micro, 4% tiny, 10% small, 25% medium, 40% large and 20% massive. Countries, flags and national symbols have a 2% base theme weight. These are planning weights. The final mix depends on placement feasibility, history and how much of each image is transparent.
+
 The weight tables above `Artist` give the base percentages. Each occurrence in the last eight pieces reduces the weight of a theme, style or palette to its base weight divided by one plus the occurrence count. The planner also sees the last twelve subjects. These preferences encourage variety without ruling out recurring motifs.
 
-Interaction weights reserve part of each placement category. For example, rainbow vandals use five of the twelve percentage points for drawing over art. Responses favor the area around the last piece. On an empty board, artists can start anywhere. Tags and rainbows need enough room to remain legible.
+Interaction weights reserve part of each placement category. For example, rainbow vandals use two of the twelve percentage points for drawing over art. Responses favor the area around the last piece. On an empty board, artists can start anywhere. Tags and rainbows need enough room to remain legible.
 
-Placement uses the live board before adding screenshot gridlines. Palette index zero (white) counts as empty, including white paint. Noise uses Shannon entropy of the colors in a candidate rectangle. Gaps and connections use painted strips around its edges as a heuristic. Behind, near, gap, connection and empty placements skip painted pixels and active blueprints. The latest active overlay gets priority when drawings overlap.
+Placement uses the live board before adding screenshot gridlines. Palette index zero (white) counts as empty, including white paint. Noise uses Shannon entropy of the colors in a candidate rectangle. Gaps and connections use painted strips around its edges as a heuristic. Behind, near, gap, connection and empty placements skip painted pixels and active blueprints. New projects skip pixels reserved for existing work.
 
 ## Worker lifecycle
 
 While idle the worker polls each replica's connection gauge every two seconds. It discounts the metrics requests and sockets opened by its own HTTP client. Once a viewer arrives the worker opens the live stream and loads a fresh snapshot before painting. After the idle grace period it cancels the painters and closes their session, including queued requests. Generation history survives this sleep cycle.
 
-Each participant opens a WebSocket, fetches the board and cooldown, consumes updates, polls stats and acts on their own cooldown. Participants share an HTTP connector and a board mirror. One additional stream decodes and updates that mirror. The load sockets count numeric triples in each text frame without constructing a separate board per connection. `BOT_TARGET` sets the simulated population (default 4,000), independent of real visitors. `BOT_RAMP_S` spreads arrivals over 60 seconds by default. `BOT_DEFENSE_S` defaults to 180. Model budgets govern shared art only. Worker logs distinguish open participants, cumulative unique writers and people defending. The page counts distinct successful painters over the last minute.
+Each participant opens a WebSocket, fetches the board and cooldown, consumes updates, polls stats and acts on their own cooldown. Participants share an HTTP connector and a board mirror. One additional stream decodes and updates that mirror. The load sockets count numeric triples in each text frame without constructing a separate board per connection. `BOT_TARGET` sets the simulated population (default 4,000), independent of real visitors. `BOT_RAMP_S` spreads arrivals over 60 seconds by default. `MAX_AI_MURALS_ACTIVE` limits queued projects. Worker logs distinguish open participants, cumulative unique writers and painters with a pending assignment. The page counts distinct successful painters over the last minute.
 
 ## Local population benchmark
 
@@ -29,7 +43,7 @@ LANES_ORIGIN=http://127.0.0.1:18090 PIXELPAGE_TRUSTED_CIDRS=127.0.0.1/32 lake ex
 python3 bots/participants.py --port 18090 --people 250 --ramp 10 --duration 30 --processes 2
 ```
 
-The benchmark uses the same client loop with random placements on cooldown instead of projects and defense. Use `--hotspot` for a single 16×16 chunk. The JSON includes end-of-run connections, distinct writers, HTTP outcomes and successful write latency including ramp-up. Steady throughput excludes ramp-up. The minimum is the sum of each process's sampled low point. Compare the requested population to actual connections and writers, check loop lag and failures, and report the backend and hardware along with any result. The command exits unsuccessfully if the population did not all connect and write. A configured population is never evidence of achieved scale.
+The benchmark uses the same client loop with random placements on cooldown instead of planned artwork. Use `--hotspot` for a single 16×16 chunk. The JSON includes end-of-run connections, distinct writers, HTTP outcomes and successful write latency including ramp-up. Steady throughput excludes ramp-up. The minimum is the sum of each process's sampled low point. Compare the requested population to actual connections and writers, check loop lag and failures, and report the backend and hardware along with any result. The command exits unsuccessfully if the population did not all connect and write. A configured population is never evidence of achieved scale.
 
 ## Regression checks
 
