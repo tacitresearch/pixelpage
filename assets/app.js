@@ -234,6 +234,7 @@
   // A successful POST can precede the live update. Never replay a stale POST
   // over another painter. Check just this pixel if the stream stays silent.
   let checking = null;
+  let live = false;
   function hasColor(index, color) {
     return PALETTE_RGBA[color].every((value, i) => imgData.data[index * 4 + i] === value);
   }
@@ -268,7 +269,8 @@
     tickCooldown();
     const index = y * BOARD_W + x;
     const same = hasColor(index, color);
-    checking = null;
+    const check = { index, color };
+    checking = check;
     try {
       const res = await fetch("/api/pixels", {
         signal: AbortSignal.timeout(15000),
@@ -280,7 +282,13 @@
       if (res.ok) {
         showToast(same ? "Saved · already that color" : `Pixel saved at (${x}, ${y})`, true);
         if (!hasColor(index, color)) {
-          const check = { index, color };
+          // Only paint a confirmed write if no stream edit or snapshot
+          // touched this pixel during the request.
+          if (live && checking === check && data.x === x && data.y === y && data.color === color) {
+            imgData.data.set(PALETTE_RGBA[color], index * 4);
+            dirty = true;
+            redraw();
+          }
           checking = check;
           setTimeout(() => verifyPixel(check), 1500);
         }
@@ -369,7 +377,8 @@
           const pixels = await loadCanvasSnapshot();
           if (socket.readyState !== WebSocket.OPEN) return;
           for (const [index, color] of pending) pixels[index] = color;
-          if (checking && pixels[checking.index] === checking.color) checking = null;
+          live = true;
+          if (placing || (checking && pixels[checking.index] === checking.color)) checking = null;
           pending = null;
           for (let i = 0; i < pixels.length; i++) {
             imgData.data.set(PALETTE_RGBA[pixels[i]], i * 4);
@@ -404,6 +413,7 @@
         socket.close();
       };
       socket.onclose = () => {
+        live = false;
         clearTimeout(timer);
         socket.onmessage = null;
         retry();

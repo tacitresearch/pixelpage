@@ -126,7 +126,7 @@ test("cancelled drags and double clicks do not paint twice, late writes cannot u
   assert.equal(app.elements.cooldown.textContent, "Placing…");
   assert.match(app.elements.toast.textContent, /previous pixel/);
   app.sockets[0].sendBatch([[0, 0, 0], [1, 0, 4], [0, 0, 6]]);
-  finish(Response.json({ event_id: 7, cooldown_ms: 5000 }));
+  finish(Response.json({ event_id: 7, x: 0, y: 0, color: 4, cooldown_ms: 5000 }));
   await flush();
   assert.deepEqual([...app.data.slice(0, 8)], [190, 0, 57, 255, 0, 0, 0, 255]);
   assert.match(app.elements.cooldown.textContent, /Wait/);
@@ -156,7 +156,7 @@ test("a saved pixel missing from the stream is recovered without retrying the wr
   let reads = 0, writes = 0;
   const app = browser(path => {
     if (path === "/api/canvas") return snapshot(reads++ ? 4 : 0);
-    if (path === "/api/pixels") writes++;
+    if (path === "/api/pixels") { writes++; return Response.json({ x: 0, y: 0, color: 4 }); }
     return Response.json({});
   });
   await flush();
@@ -164,6 +164,8 @@ test("a saved pixel missing from the stream is recovered without retrying the wr
   app.click("pointerup");
   await flush();
   assert.match(app.elements.toast.textContent, /Pixel saved at/);
+  assert.equal(reads, 1);
+  assert.deepEqual([...app.data.slice(0, 4)], [0, 0, 0, 255]);
   const [check] = [...app.timers].find(([, ms]) => ms === 1500);
   await check();
   assert.equal(writes, 1);
@@ -205,4 +207,49 @@ test("same-color placements and failed requests give feedback and release the bu
     assert.equal(app.elements.cooldown.textContent, "Ready");
     assert.ok(![...app.timers.values()].includes(1500));
   }
+});
+
+test("confirmation during reconnect waits for the fresh board and does not replay a write", async () => {
+  let writes = 0, reads = 0;
+  const app = browser(path => {
+    if (path === "/api/canvas") return snapshot(reads++ ? 4 : 0);
+    if (path === "/api/pixels") {
+      writes++;
+      return Response.json({ x: 0, y: 0, color: 4 });
+    }
+    return Response.json({});
+  });
+  await flush();
+  app.sockets[0].sendBatch({ resync: true });
+  const [connect] = app.timers.keys();
+  app.click("pointerdown");
+  app.click("pointerup");
+  await flush();
+  assert.deepEqual([...app.data.slice(0, 4)], [255, 255, 255, 255]);
+  connect();
+  await flush();
+  assert.deepEqual([...app.data.slice(0, 4)], [0, 0, 0, 255]);
+  const [check] = [...app.timers].find(([, ms]) => ms === 1500);
+  await check();
+  assert.equal(writes, 1);
+  assert.equal(reads, 2);
+});
+
+test("a live update after an immediate confirmation cancels verification", async () => {
+  let reads = 0;
+  const app = browser(path => {
+    if (path === "/api/canvas") { reads++; return snapshot(); }
+    if (path === "/api/pixels") return Response.json({ x: 0, y: 0, color: 4 });
+    return Response.json({});
+  });
+  await flush();
+  app.click("pointerdown");
+  app.click("pointerup");
+  await flush();
+  assert.deepEqual([...app.data.slice(0, 4)], [0, 0, 0, 255]);
+  app.sockets[0].sendBatch([[0, 0, 6]]);
+  const [check] = [...app.timers].find(([, ms]) => ms === 1500);
+  await check();
+  assert.equal(reads, 1);
+  assert.deepEqual([...app.data.slice(0, 4)], [190, 0, 57, 255]);
 });
