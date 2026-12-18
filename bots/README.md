@@ -22,7 +22,7 @@ The [director](ambient_bots.py) supplies new designs. It checks available space 
 
 After the first piece, each candidate has a 70% chance of introducing a new artist, 20% of bringing back an artist from the last 32 pieces, and 10% of responding to the latest piece. History lives in the worker process and resets on restart. Returning artists keep their handle, theme, skill, visual style, behavior and preferred colors. Placement and size are drawn again.
 
-The base size mix is 15% micro, 20% tiny, 30% small, 22% medium, 10% large and 3% massive. Countries, flags and national symbols have a 2% base theme weight. These are planning weights. The final mix depends on placement feasibility, history and how much of each image is transparent.
+The base size mix is 15% micro, 27% tiny, 40% small, 13% medium, 4% large and 1% massive. Countries, flags and national symbols have a 2% base theme weight. These are planning weights. The final mix depends on placement feasibility, history and how much of each image is transparent.
 
 The weight tables above `Artist` give the base percentages. Each occurrence in the last eight pieces reduces the weight of a theme, style or palette to its base weight divided by one plus the occurrence count. The planner also sees the last twelve subjects. These preferences encourage variety without ruling out recurring motifs.
 

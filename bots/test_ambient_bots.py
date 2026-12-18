@@ -44,7 +44,7 @@ class Artists(unittest.TestCase):
                             for _ in range(1000)), 160)
 
     def test_small_plans_survive_startup_and_consecutive_small_pieces(self):
-        self.assertEqual(bots.SIZES, dict(micro=15, tiny=20, small=30, medium=22, large=10, massive=3))
+        self.assertEqual(bots.SIZES, dict(micro=15, tiny=27, small=40, medium=13, large=4, massive=1))
         with patch.object(bots, "cast_artist", return_value=(self.artist, "new", "random", "small")):
             for history in ([], [self.last, self.last]):
                 plan = bots.plan_piece(self.board, history, set())

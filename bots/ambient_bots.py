@@ -249,7 +249,7 @@ def seed_subject(attempt):
     return theme, subject, SETTINGS[(index + cycle) % len(SETTINGS)]
 
 
-SIZES = {"micro": 15, "tiny": 20, "small": 30, "medium": 22, "large": 10, "massive": 3}
+SIZES = {"micro": 15, "tiny": 27, "small": 40, "medium": 13, "large": 4, "massive": 1}
 SPANS = {"micro": (3, 8), "tiny": (9, 16), "small": (17, 32),
          "medium": (33, 56), "large": (57, 88), "massive": (89, 128)}
 SKILLS = {"endearingly bad, crooked and uneven": 12, "casual amateur": 25,
