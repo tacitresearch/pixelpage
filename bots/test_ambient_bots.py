@@ -43,9 +43,13 @@ class Artists(unittest.TestCase):
         self.assertLess(sum(bots.pick({"a": 1, "b": 1}, ["a"]*8) == "a"
                             for _ in range(1000)), 160)
 
-    def test_most_plans_have_room_for_detail(self):
-        self.assertEqual(sum(bots.SIZES[k] for k in ("micro", "tiny")), 5)
-        self.assertGreaterEqual(bots.SIZES["large"] + bots.SIZES["massive"], 60)
+    def test_small_plans_survive_startup_and_consecutive_small_pieces(self):
+        self.assertEqual(bots.SIZES, dict(micro=15, tiny=20, small=30, medium=22, large=10, massive=3))
+        with patch.object(bots, "cast_artist", return_value=(self.artist, "new", "random", "small")):
+            for history in ([], [self.last, self.last]):
+                plan = bots.plan_piece(self.board, history, set())
+                self.assertEqual(plan[3], "small")
+                self.assertLessEqual(max(plan[-2:]), 32)
         self.assertEqual(bots.THEMES["countries, flags and national symbols"], 2)
 
     def test_empty_plans_do_not_generate_substitutes(self):
