@@ -65,6 +65,13 @@ class LibraryTests(unittest.TestCase):
         self.assertFalse(reserve_seed(self.library.db, 1))
         self.assertIsNone(self.library.save(self.entry, bytes([3])*4, 0, 2))
 
+    def test_seed_briefs_are_distinct_and_follow_persona_mix(self):
+        from collections import Counter
+        briefs = [bots.seed_subject(i) for i in range(1, 2001)]
+        self.assertEqual(len(set(briefs)), 2000)
+        self.assertEqual(Counter(theme for theme, _, _ in briefs[:100]), bots.THEMES)
+        self.assertEqual(len({subject for _, subject, _ in briefs[:100]}), 100)
+
     def test_seed_only_uses_capped_text_request(self):
         plan = {"name": "robot", "grid": ["KRYG"*6]*24}
         response = {"choices": [{"message": {"content": json.dumps(plan)}}]}
