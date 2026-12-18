@@ -208,16 +208,43 @@ def _openai_json_post(api_key: str, url: str, body: dict, timeout: float = 90.0)
 # Base weights. Recent repeats and physical constraints change the realized mix.
 PLACES = {"empty": 10, "near": 20, "noise": 25, "over": 12, "gap": 10,
           "behind": 8, "edge": 5, "connect": 5, "random": 5}
-THEMES = {
-    "goofy doodles, smileys and silly little guys": 10, "tags and inside jokes": 10,
-    "programming languages, mascots and developer culture": 8, "video games": 8,
-    "anime and manga": 7, "internet memes and obscure references": 7,
-    "countries, flags and national symbols": 2, "movies and television": 6,
-    "history, Rome and other civilizations across eras": 6, "animals and nature": 7,
-    "AI Twitter, Lean and simulator lore": 5, "fantasy and mythology": 5,
-    "pop culture and music": 4, "space and science": 3, "food and everyday objects": 3,
-    "abstract geometry and patterns": 3, "architecture and landmarks": 5, "sports": 1,
+# One concrete seed subject per percentage point of the director's theme mix.
+SUBJECTS = {
+    "goofy doodles, smileys and silly little guys": "frog drummer|sleepy toaster|grinning turnip|sunglasses sun|dancing cactus|roller skate snail|grumpy blob|banana wizard|clown fish|pirate duck",
+    "tags and inside jokes": "spray can|bubble graffiti|paint roller|sticker bomb|marker pen|wildstyle initials|mascot stencil|chalk cartoon|dripping crown|skateboard sticker",
+    "programming languages, mascots and developer culture": "compiler crab|terminal cursor|debug beetle|keyboard|rubber duck debugger|lambda machine|circuit board|floppy disk",
+    "video games": "arcade cabinet|dungeon key|potion merchant|treasure chest|racing kart|boss monster|handheld console|platformer hero",
+    "anime and manga": "mecha pilot|ramen chef|magical archer|shrine guardian|ninja courier|samurai portrait|spirit fox",
+    "internet memes and obscure references": "dial-up modem|404 ghost|pixel sunglasses|loading dinosaur|spam envelope|cat at laptop|buffering hourglass",
+    "countries, flags and national symbols": "national flower|heraldic shield",
+    "movies and television": "film projector|stunt car|movie camera|alien detective|kaiju|retro TV",
+    "history, Rome and other civilizations across eras": "Roman legionary|Mayan pyramid|Viking longship|Egyptian sphinx|Greek amphora|medieval knight",
+    "animals and nature": "octopus|orchid|tree frog|snow leopard|kingfisher|red panda|mushroom grove",
+    "AI Twitter, Lean and simulator lore": "proof tree|robot librarian|theorem scroll|neural chip|simulator terminal",
+    "fantasy and mythology": "dragon|griffin|mermaid|phoenix|enchanted sword",
+    "pop culture and music": "electric guitar|turntable|cassette player|concert singer",
+    "space and science": "lunar lander|telescope|microscope",
+    "food and everyday objects": "coffee pot|sushi platter|ice cream cart",
+    "abstract geometry and patterns": "impossible staircase|stained glass|optical illusion",
+    "architecture and landmarks": "pagoda|windmill|gothic cathedral|suspension bridge|cliffside castle",
+    "sports": "goalkeeper",
 }
+THEMES = {theme: len(items.split("|")) for theme, items in SUBJECTS.items()}
+SEED_SUBJECTS = [(theme, item) for theme, items in SUBJECTS.items() for item in items.split("|")]
+random.Random(123).shuffle(SEED_SUBJECTS)
+SETTINGS = ("underwater", "desert ruins", "snowstorm", "deep space", "neon city", "tropical jungle",
+            "cherry blossom festival", "volcanic island", "clockwork workshop", "moonlit rooftops",
+            "wild west", "candy kingdom", "solar eclipse", "autumn forest", "thunderstorm",
+            "coral reef", "floating islands", "ancient temple", "midnight carnival", "crystal cave",
+            "bamboo garden", "pirate harbor", "steam railway", "Mars colony", "haunted mansion")
+
+
+def seed_subject(attempt):
+    cycle, index = divmod(attempt - 1, len(SEED_SUBJECTS))
+    theme, subject = SEED_SUBJECTS[index]
+    return theme, subject, SETTINGS[(index + cycle) % len(SETTINGS)]
+
+
 SIZES = {"micro": 1, "tiny": 4, "small": 10, "medium": 25, "large": 40, "massive": 20}
 SPANS = {"micro": (3, 8), "tiny": (9, 16), "small": (17, 32),
          "medium": (33, 56), "large": (57, 88), "massive": (89, 128)}
@@ -582,14 +609,15 @@ def position_copy(row, painter, snapshot, occupied):
 def make_seed(key, attempt, recent):
     painter = profile(attempt)
     style = painter.style
-    artist = Artist(f"Artist{attempt}", painter.theme, pick(SKILLS), style, "independent", pick(PALETTES))
+    theme, subject, setting = seed_subject(attempt)
+    artist = Artist(f"Artist{attempt}", theme, pick(SKILLS), style, "independent", pick(PALETTES))
     side = random.choice((24, 32, 36, 40, 48))
     prompt = (
         f"Draw one original {side}x{side} pixel art sprite. Theme: {artist.theme}. "
-        f"Style: {style}, {artist.palette}. Variation {attempt}. Invent a distinctive specific "
-        "subject with personality, a clear silhouette, highlights, shadows and a strong outline. "
+        f"Draw a {subject} with a {setting} motif. Keep the {subject} unmistakable. "
+        f"Style: {style}, {artist.palette}. Give it a clear silhouette, highlights, shadows and a strong outline. "
         "Use the whole grid. Avoid plain flags, text, generic icons and repeated patterns. "
-        f"Avoid these recent subjects: {recent}. Return JSON with a short name and grid, "
+        f"Avoid these recent names: {recent}. Return JSON with a short descriptive name and grid, "
         f"an array of {side} equal width strings of {side} characters. {PALETTE_LEGEND}."
     )
     if len(prompt.encode()) > 3000:
