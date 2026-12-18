@@ -87,8 +87,9 @@ def remix(row, profile):
     """Vary scale and swap accent colors without changing transparency or neutrals."""
     w, h = row["width"], row["height"]
     image = Image.frombytes("L", (w, h), zlib.decompress(row["bitmap"]))
-    scale = min(128 / max(w, h), max(.75, min(1.5, profile.size / max(w, h))))
-    if min(w, h) < 12:
+    # Shrink old murals to the requested span, keeping at least 16px of detail.
+    scale = min(1.5, max(16, profile.size) / max(w, h))
+    if min(w, h) < 12 or max(w, h) <= 16:
         scale = 1  # preserve lettering and native grids
     size = max(1, round(w * scale)), max(1, round(h * scale))
     image = image.resize(size, Image.Resampling.NEAREST)

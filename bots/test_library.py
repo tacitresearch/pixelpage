@@ -34,6 +34,13 @@ class LibraryTests(unittest.TestCase):
         reopened.used(key, 1900)
         self.assertIsNone(self.library.pick(self.profile, 1901, set()))
 
+    def test_cached_murals_can_shrink_to_small_without_rewriting_the_source(self):
+        entry = replace(self.entry, w=120, h=80)
+        self.library.save(entry, bytes([4]) * 9600, 0)
+        row = self.library.pick(self.profile, 2000, set())
+        self.assertEqual(remix(row, replace(self.profile, size=24)).size, (24, 16))
+        self.assertEqual(remix(row, replace(self.profile, size=120)).size, (120, 80))
+
     def test_personal_preferences_and_project_membership(self):
         self.assertEqual(bots.profile(34), self.profile)
         self.assertNotEqual(bots.profile(35), self.profile)

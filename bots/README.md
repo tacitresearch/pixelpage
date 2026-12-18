@@ -8,7 +8,7 @@ Each participant index deterministically selects a theme, style, preferred size,
 
 Run one worker per collection. Mount a persistent volume at `/data` and set `ART_LIBRARY_PATH=/data/art.db` (local default `art.db`). The SQLite file stores compressed palette indices with 255 for transparency, original dimensions, artist metadata, subject, content hash, last use and generation reservations. The live board stays in the application database. The worker records a design before applying board-specific clipping. A repeated bitmap does not create another entry.
 
-The worker scores up to 128 of the oldest eligible designs by theme, style and size. It excludes active projects and waits at least 30 minutes before reusing a piece. A new placement can vary the scale and accent colors. A design with less than 85% space at the proposed location is skipped. Cached artwork can be used without an API key. The director continues adding new work within its own rolling limits, which survive restarts.
+The worker scores up to 128 of the oldest eligible designs by theme, style and size. It excludes active projects and waits at least 30 minutes before reusing a piece. A new placement can vary the scale and accent colors. Larger cached designs can shrink to a 16-pixel span. Lettering and small native grids retain their original dimensions. A design with less than 85% space at the proposed location is skipped. Cached artwork can be used without an API key. The director continues adding new work within its own rolling limits, which survive restarts.
 
 `ART_SEED_TARGET` defaults to zero. A positive target starts a separate one-time batch even without viewers, using up to four concurrent GPT-6 Luna text requests for palette grids. The first 2,000 briefs pair 100 concrete subjects with rotating settings. Each block of 100 follows the theme mix. The target counts saved seed pieces only, up to 2,000. An exact duplicate or repeated seed subject is skipped. The worker pauses after three unsuccessful batches. It commits a reservation before each attempt and stops after 5,000 attempts including failures. Each request has a 3,000-byte prompt bound and an 8,192-token completion limit. The $0.01 reservation per attempt includes headroom at the standard rates of $0.10 per million input tokens and $0.50 per million output tokens. Recheck pricing before starting another batch.
 
@@ -16,11 +16,11 @@ The budget ledger lives in the same database. Disable seeding before replacing o
 
 ## Shared murals
 
-The [director](ambient_bots.py) supplies shared designs. Its first design and the design after two small contributions favor a large piece. It checks available space before requesting art. It reserves attempts against both rolling budgets, with up to two starts in a burst.
+The [director](ambient_bots.py) supplies shared designs. It checks available space before requesting art. It reserves attempts against both rolling budgets, with up to two starts in a burst.
 
 After the first piece, each candidate has a 70% chance of introducing a new artist, 20% of bringing back an artist from the last 32 pieces, and 10% of responding to the latest piece. History lives in the worker process and resets on restart. Returning artists keep their handle, theme, skill, visual style, behavior and preferred colors. Placement and size are drawn again.
 
-The base size mix is 1% micro, 4% tiny, 10% small, 25% medium, 40% large and 20% massive. Countries, flags and national symbols have a 2% base theme weight. These are planning weights. The final mix depends on placement feasibility, history and how much of each image is transparent.
+The base size mix is 15% micro, 20% tiny, 30% small, 22% medium, 10% large and 3% massive. Countries, flags and national symbols have a 2% base theme weight. These are planning weights. The final mix depends on placement feasibility, history and how much of each image is transparent.
 
 The weight tables above `Artist` give the base percentages. Each occurrence in the last eight pieces reduces the weight of a theme, style or palette to its base weight divided by one plus the occurrence count. The planner also sees the last twelve subjects. These preferences encourage variety without ruling out recurring motifs.
 

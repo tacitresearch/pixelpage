@@ -245,7 +245,7 @@ def seed_subject(attempt):
     return theme, subject, SETTINGS[(index + cycle) % len(SETTINGS)]
 
 
-SIZES = {"micro": 1, "tiny": 4, "small": 10, "medium": 25, "large": 40, "massive": 20}
+SIZES = {"micro": 15, "tiny": 20, "small": 30, "medium": 22, "large": 10, "massive": 3}
 SPANS = {"micro": (3, 8), "tiny": (9, 16), "small": (17, 32),
          "medium": (33, 56), "large": (57, 88), "massive": (89, 128)}
 SKILLS = {"endearingly bad, crooked and uneven": 12, "casual amateur": 25,
@@ -437,17 +437,10 @@ def plan_piece(board, history, occupied):
     for point in occupied:
         blocked.putpixel(point, 1)
     has_ink = bool(board.getbbox())
-    # Keep small contributions, but also give the painters a substantial shared project.
-    large = not history or (len(history) >= 2 and all(a.pixels < 400 for a in history[-2:]))
     for _ in range(12):
         artist, role, place, tier = cast_artist(history, has_ink)
         tag = wants_tag(artist)
         rainbow = artist.action == "rainbow vandal"
-        if large:
-            if tag or rainbow or artist.action in ("add accessories", "repair or improve"):
-                continue
-            if tier != "massive":
-                tier = "large"
         lo, hi = SPANS[tier]
         w = h = random.randint(lo, hi)
         if tag:
