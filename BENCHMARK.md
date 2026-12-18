@@ -31,7 +31,9 @@ It retried 3,451 conflicting placement attempts. No placement exhausted retries.
 A separate 60-second measurement after ramp reached 701.16 placements/s with all
 4,000 connected at the end, p95 of 318 ms, 60 requests in flight, and no recorded
 errors. The 1,000 and longer 4,000 measurements used the local build before the final
-shutdown-only PostgreSQL cancellation change. The 4,000 short run used the Git pin.
+shutdown-only PostgreSQL cancellation change. The 4,000 short run used the original Git pin 134498c9. The later
+reviewed pin 84da195e fixes snapshot expiry and refresh generation handling.
+The table records the earlier measurements.
 
 ## 10,000 participants
 
@@ -97,3 +99,43 @@ Set LANES_TEST_PREDICATE_LOCKS=256 on the fixture command to test the larger bud
 Redirect stderr to a file to keep request logs off the terminal. A nonzero exit
 indicates an incomplete run or a harness failure. Inspect the JSON for disconnects,
 non-200 replies, generator lag and outstanding requests even on a successful exit.
+
+## Isolated fan-out and replay investigation
+
+On the initial 134498c9 runtime, one writer process offered 400 single-pixel
+placements per second to uniform random coordinates, using a fresh identity
+per write. Each eight-second phase added readers in separate processes
+(1,000 sockets per reader process). Readers drained batches without reconnecting.
+The phases used one database in ascending order, so the board and log also grew.
+These are server CPU seconds per elapsed second, HTTP p95 across all statuses,
+and store conflict counts including retried attempts.
+
+| Target listeners | Idle cores | Active cores | p95 | Conflicts | 503s out of 3,200 |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 0.040 | 0.25 | 1.95 ms | 133 | 1 |
+| 2,000 | 0.030 | 0.55 | 6.16 ms | 85 | 0 |
+| 4,000 | 0.045 | 0.89 | 6.64 ms | 174 | 0 |
+| 6,000 | 0.045 | 1.50 | 80.74 ms | 1,263 | 14 |
+| 8,000 | 0.060 | 2.14 | 260.76 ms | 3,289 | 166 |
+| 10,000 | 0.055 | 2.82 | 276.15 ms | 6,209 | 537 |
+
+All 537 final-phase failures exhausted serialization retries. None ended
+unavailable. Compare that with the full participant workload above where
+unavailability dominated. Holding idle connections was cheap here. To attribute
+the change in conflicts, measure event-loop delay, checkout time and database
+round trips separately under fixed fan-out and reconnect rates.
+
+### Release blocker for reconnect correctness
+
+On a fresh database with ten server loops, issue sequential writes of color 1
+at (5,6) through 22 separate HTTP sessions with distinct actors. Snapshot with
+Cache-Control no-cache. Reuse the first session with a new actor to change it
+to color 2. Wait two seconds and reconnect using the earlier cursor. In the
+observed run the first cursor was 21,505 and the later commit had ID 2.
+A fresh snapshot contained color 2 with the same cursor. The reconnect had
+no replay during 1.5 seconds of observation. The browser also ignores updates
+with IDs below its snapshot cursor. Exact IDs depend on connection scheduling.
+
+Before relying on incremental replay, test a resume token that orders committed
+changes, including late commits, reconnects and retention gaps. Retain the
+authoritative snapshot fallback when continuity cannot be established.

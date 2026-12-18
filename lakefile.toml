@@ -8,7 +8,7 @@ restoreAllArtifacts = true
 [[require]]
 name = "lanes"
 git = "https://github.com/tacitresearch/lanes"
-rev = "134498c922cdd8781b712de34b7c62bc152d8eaf"
+rev = "84da195e654ab3594bb4027131eb9d785609071d"
 
 [[lean_lib]]
 name = "PixelPage"
