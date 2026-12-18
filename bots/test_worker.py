@@ -97,6 +97,9 @@ class Worker(unittest.IsolatedAsyncioTestCase):
         sessions = []
 
         writes = set()
+        paintings = {}
+        placements = {}
+        second_turn = asyncio.Event()
 
         async def info(request):
             sockets.add(request.transport)
@@ -127,6 +130,12 @@ class Worker(unittest.IsolatedAsyncioTestCase):
         async def pixel(request):
             sockets.add(request.transport)
             actor = request.headers["X-Forwarded-For"]
+            row = (await request.json())["y"]
+            self.assertEqual(paintings.setdefault(actor, row), row)
+            if release.is_set():
+                placements.setdefault(actor, []).append(loop.time())
+                if len(placements[actor]) == 2:
+                    second_turn.set()
             writes.add(actor)
             if len(writes) == 12:
                 writing.set()
@@ -146,13 +155,26 @@ class Worker(unittest.IsolatedAsyncioTestCase):
             env["ART_LIBRARY_PATH"] = ":memory:"
             mural = bots.Faction("test", 0, 0, 12, 1, [(x, 0, 3) for x in range(12)], bytes([3])*12)
             entry = bots.Artwork(bots.Artist("test", "nature", "", "", "", ""), "test", 0, 0, 12, 1)
+            # One generated painting and eleven cached designs, one row per owner.
+            env["MAX_AI_MURALS_ACTIVE"] = "1"
+            library = bots.Library(":memory:")
+            self.addCleanup(library.db.close)
+            for color in range(5, 16):
+                library.save(entry, bytes([color])*12, 0)
+
+            def position(row, painter, snapshot, occupied):
+                return [(x, row["id"], 3) for x in range(12)]
+
             with (patch.dict(os.environ, env, clear=True),
+                  patch.object(bots, "Library", return_value=library),
+                  patch.object(bots, "position_copy", side_effect=position),
                   patch.object(bots, "generate_ai_mural_sync", return_value=(mural, "", entry)),
                   patch.object(loop, "add_signal_handler"),
                   patch.object(loop, "getaddrinfo", return_value=addresses)):
                 worker = asyncio.create_task(bots.run())
                 try:
                     await asyncio.wait_for(writing.wait(), 5)
+                    self.assertEqual(set(paintings.values()), set(range(12)))
                     self.assertEqual(len(sessions), 13)  # one shared plan plus twelve participant streams
                     visitors = 0
                     await asyncio.wait_for(closed.wait(), 6)
@@ -163,6 +185,10 @@ class Worker(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(writing.wait(), 6)
                     self.assertEqual(len(sessions), 26)
                     self.assertTrue(writes.issubset(set(sessions[13:])))
+                    await asyncio.wait_for(second_turn.wait(), 8)
+                    for times in placements.values():
+                        if len(times) > 1:
+                            self.assertGreaterEqual(times[1] - times[0], 5)
                 finally:
                     release.set()
                     worker.cancel()

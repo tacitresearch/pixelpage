@@ -1,8 +1,8 @@
 # Pixelpage artists
 
-The [scheduler](scheduler.py) distributes projects across the available painters, one pixel per person per turn. An acknowledged placement is finished, even if someone changes it later. Failed requests can retry while the original color is still visible. The worker skips edits it sees during generation or before a painter's turn.
+The [scheduler](scheduler.py) gives each painting one owner until completion. Only that participant places its pixels, one per cooldown (at least five seconds on the default server). An acknowledged placement is finished, even if someone changes it later. Failed requests can retry while the original color is still visible. The worker skips edits it sees during generation or before a painter's turn.
 
-Each participant index deterministically selects a theme, style, preferred size, placement strategy, accent colors and tendency to start projects. Painters stick with a project until its pixels are assigned. They can propose a piece from the library or join a project, favoring their own theme. With no available designs, they wait for new work. There are no startup banners, recurring defenses or filler drawings. A restart leaves the existing board in place.
+Each participant index deterministically selects a theme, style, preferred size, placement strategy and accent colors. Idle painters claim an unowned design, favoring their theme, or pick a separate piece from the library. Ownership survives reconnects and idle sleep. With no available designs, they wait for new work. There are no startup banners, recurring defenses or filler drawings. A restart leaves the existing board in place.
 
 ## Persistent library
 
@@ -16,13 +16,13 @@ Before saving or scheduling generated art, the worker rejects any single solid r
 
 The budget ledger lives in the same database. Disable seeding before replacing or restoring the volume to avoid replaying paid work. Check `[seed]` logs for progress and the worker's `library` and `reused` counts for live use.
 
-## Shared murals
+## Fresh artwork
 
-The [director](ambient_bots.py) supplies shared designs. It checks available space before requesting art. It reserves attempts against both rolling budgets, with up to two starts in a burst.
+The [director](ambient_bots.py) supplies new designs. It checks available space before requesting art. It reserves attempts against both rolling budgets, with up to two starts in a burst.
 
 After the first piece, each candidate has a 70% chance of introducing a new artist, 20% of bringing back an artist from the last 32 pieces, and 10% of responding to the latest piece. History lives in the worker process and resets on restart. Returning artists keep their handle, theme, skill, visual style, behavior and preferred colors. Placement and size are drawn again.
 
-The base size mix is 15% micro, 20% tiny, 30% small, 22% medium, 10% large and 3% massive. Countries, flags and national symbols have a 2% base theme weight. These are planning weights. The final mix depends on placement feasibility, history and how much of each image is transparent.
+The base size mix is 15% micro, 27% tiny, 40% small, 13% medium, 4% large and 1% massive. Countries, flags and national symbols have a 2% base theme weight. These are planning weights. The final mix depends on placement feasibility, history and how much of each image is transparent.
 
 The weight tables above `Artist` give the base percentages. Each occurrence in the last eight pieces reduces the weight of a theme, style or palette to its base weight divided by one plus the occurrence count. The planner also sees the last twelve subjects. These preferences encourage variety without ruling out recurring motifs.
 
@@ -34,7 +34,7 @@ Placement uses the live board before adding screenshot gridlines. Palette index 
 
 While idle the worker polls each replica's connection gauge every two seconds. It discounts the metrics requests and sockets opened by its own HTTP client. Once a viewer arrives the worker opens the live stream and loads a fresh snapshot before painting. After the idle grace period it cancels the painters and closes their session, including queued requests. Generation history survives this sleep cycle.
 
-Each participant opens a WebSocket, fetches the board and cooldown, consumes updates, polls stats and acts on their own cooldown. Participants share an HTTP connector and a board mirror. One additional stream decodes and updates that mirror. The load sockets count numeric triples in each text frame without constructing a separate board per connection. `BOT_TARGET` sets the simulated population (default 4,000), independent of real visitors. `BOT_RAMP_S` spreads arrivals over 60 seconds by default. `MAX_AI_MURALS_ACTIVE` limits queued projects. Worker logs distinguish open participants, cumulative unique writers and painters with a pending assignment. The page counts distinct successful painters over the last minute.
+Each participant opens a WebSocket, fetches the board and cooldown, consumes updates, polls stats and acts on their own cooldown. Participants share an HTTP connector and a board mirror. One additional stream decodes and updates that mirror. The load sockets count numeric triples in each text frame without constructing a separate board per connection. `BOT_TARGET` sets the simulated population (default 4,000), independent of real visitors. `BOT_RAMP_S` spreads arrivals over 60 seconds by default. `MAX_AI_MURALS_ACTIVE` limits unclaimed fresh designs (default 18). Zero disables painting. Cached designs can run concurrently up to the available painters, eligible designs and board space. Logs distinguish open participants, cumulative unique writers, queued designs and owners of unfinished paintings. The page counts distinct successful painters over the last minute.
 
 ## Local population benchmark
 
