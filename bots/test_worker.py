@@ -55,7 +55,10 @@ class Worker(unittest.IsolatedAsyncioTestCase):
 
         async def info(request):
             sockets.add(request.transport)
-            return web.json_response({"remaining_ms": 0, "active_users": 1})
+            # A transient stats failure must not disconnect any painter.
+            if request.path == "/api/stats":
+                return web.Response(status=503)
+            return web.json_response({"remaining_ms": 0})
 
         async def metrics(request):
             live = sum(not s.is_closing() for s in sockets)

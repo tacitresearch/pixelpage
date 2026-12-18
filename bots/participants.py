@@ -45,9 +45,14 @@ async def participant(client, index, ramp_delay, cooldown, choose, finish, resul
         while True:
             now = time.monotonic()
             if now >= next_stats:
-                async with client.get("/api/stats", headers=headers) as res:
-                    res.raise_for_status()
-                    await res.json()
+                # Stats are optional in the browser. A failed poll must not restart
+                # a healthy stream and trigger another 256 KiB canvas download.
+                try:
+                    async with client.get("/api/stats", headers=headers, timeout=4) as res:
+                        res.raise_for_status()
+                        await res.json()
+                except (aiohttp.ClientError, OSError, ValueError):
+                    results.errors["stats"] += 1
                 next_stats = time.monotonic() + 4
             if now >= next_write:
                 pixel = choose()
@@ -72,6 +77,8 @@ async def participant(client, index, ramp_delay, cooldown, choose, finish, resul
                             else:
                                 await response.read()
                                 delay = max(1, float(response.headers.get("Retry-After", 1)))
+                    except (aiohttp.ClientError, OSError, ValueError, KeyError, TypeError):
+                        results.errors["placement"] += 1
                     finally:
                         results.inflight -= 1
                         next_write = time.monotonic() + delay + random.uniform(.05, .5)
