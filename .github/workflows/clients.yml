@@ -1,0 +1,27 @@
+name: Pixelpage clients
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  clients:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test browser client
+        run: node --test Tests/app.test.js
+      - name: Build production worker
+        run: docker build -t pixelpage-worker bots
+      - name: Test worker with loopback only
+        run: |
+          docker run --rm --network none -v "$PWD/bots:/tests:ro" pixelpage-worker \
+            sh -c 'cp /tests/test_*.py . && python -B -m unittest discover -v'

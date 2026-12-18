@@ -18,14 +18,32 @@ class Worker(unittest.IsolatedAsyncioTestCase):
 
     async def test_unreachable_address_does_not_hide_visitors(self):
         async def metrics(request):
-            return web.Response(text="lanes_http_connections 2\n")
+            return web.Response(text=f"lanes_http_connections {count}\n")
 
         app = web.Application()
         app.router.add_get("/metrics", metrics)
         async with TestServer(app, host="127.0.0.1") as server:
             addresses = [(0, 0, 0, "", (ip, server.port)) for ip in ("::1", "127.0.0.1")]
-            with patch.object(asyncio.get_running_loop(), "getaddrinfo", return_value=addresses):
-                self.assertEqual(await bots.scrape_connections(server.make_url("/"), ""), 1)
+            url = server.make_url("/")
+            with patch.object(asyncio.get_running_loop(), "getaddrinfo", return_value=addresses) as lookup:
+                count = 2
+                self.assertEqual(await bots.scrape_connections(url, ""), 1)
+                count = 1
+                self.assertEqual(await bots.scrape_connections(url, ""), 0)
+                lookup.return_value = addresses[:1]
+                self.assertIsNone(await bots.scrape_connections(url, ""))
+
+    async def test_bad_metrics_are_not_a_visitor_count(self):
+        async def metrics(request):
+            if request.headers.get("Authorization") != "Bearer test":
+                return web.Response(status=403)
+            return web.Response(text="lanes_http_connections_refused_total 99\n")
+
+        app = web.Application()
+        app.router.add_get("/metrics", metrics)
+        async with TestServer(app) as server:
+            for token in ("", "test"):
+                self.assertIsNone(await bots.scrape_connections(server.make_url("/"), token))
 
     async def test_wake_after_idle_with_busy_pool(self):
         visitors = 1
@@ -53,7 +71,8 @@ class Worker(unittest.IsolatedAsyncioTestCase):
 
         async def pixel(request):
             sockets.add(request.transport)
-            writing.set()
+            if len(sessions) > 1 or len(sockets) >= 3:
+                writing.set()
             await release.wait()
             return web.json_response({"event_id": 1})
 
@@ -63,8 +82,11 @@ class Worker(unittest.IsolatedAsyncioTestCase):
         async with TestServer(app) as server:
             env = {"PIXELPAGE_INTERNAL_URL": str(server.make_url("/")), "BOT_TARGET": "12",
                    "BOT_POOL_SIZE": "2", "BOT_IDLE_GRACE_S": "0", "BOT_COOLDOWN_S": "0.01"}
-            with patch.dict(os.environ, env, clear=True), patch.object(
-                    asyncio.get_running_loop(), "add_signal_handler"):
+            loop = asyncio.get_running_loop()
+            addresses = [(0, 0, 0, "", (ip, server.port)) for ip in ("::1", "127.0.0.1")]
+            with (patch.dict(os.environ, env, clear=True),
+                  patch.object(loop, "add_signal_handler"),
+                  patch.object(loop, "getaddrinfo", return_value=addresses)):
                 worker = asyncio.create_task(bots.run())
                 try:
                     await asyncio.wait_for(writing.wait(), 5)

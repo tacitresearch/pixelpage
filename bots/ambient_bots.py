@@ -665,7 +665,7 @@ async def scrape_connections(url: URL, token: str) -> int | None:
             counts = [value for value in results if isinstance(value, int)]
             if counts:
                 return sum(counts)
-            raise OSError(f"no reachable metrics endpoint: {results[:1]}")
+            raise OSError("no reachable metrics endpoint")
     except (OSError, aiohttp.ClientError, ValueError) as exc:
         print(f"[monitor] metrics unavailable: {exc}")
         return None

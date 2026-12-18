@@ -21,3 +21,5 @@ python3 -m pip install pillow "aiohttp>=3.12,<4"
 node --test Tests/app.test.js
 python3 -m unittest discover -s bots -v
 ```
+
+GitHub Actions runs the browser tests and builds the production worker on pull requests, merge groups and pushes to main. Worker tests run inside that image with external networking disabled. The wake-up test leaves writes pending while the last visitor disconnects, then checks that a single returning visitor triggers a new stream and a new write even with one unreachable address.
