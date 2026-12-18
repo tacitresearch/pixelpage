@@ -282,6 +282,16 @@ body {
   box-shadow: var(--shadow);
 }
 
+.toast.info {
+  background: var(--surface);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+@media (max-width: 560px) {
+  .toast { bottom: 162px; }
+}
+
 .toast.show {
   opacity: 1;
   transform: translateX(-50%) translateY(0);

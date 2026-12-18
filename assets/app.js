@@ -53,7 +53,8 @@
   }
 
   let toastTimer = null;
-  function showToast(msg) {
+  function showToast(msg, info = false) {
+    toastEl.classList.toggle("info", info);
     toastEl.textContent = msg;
     toastEl.classList.add("show");
     clearTimeout(toastTimer);
@@ -216,7 +217,10 @@
   function tickCooldown() {
     clearTimeout(cooldownTimer);
     const rem = nextAllowedAt - Date.now();
-    if (rem <= 0) {
+    if (placing) {
+      cooldownEl.textContent = "Placing…";
+      cooldownEl.className = "mono cooldown waiting";
+    } else if (rem <= 0) {
       cooldownEl.textContent = "Ready";
       cooldownEl.className = "mono cooldown ready";
     } else {
@@ -227,13 +231,46 @@
   }
 
 
+  // A successful POST can precede the live update. Never replay a stale POST
+  // over another painter. Check just this pixel if the stream stays silent.
+  let checking = null;
+  let live = false;
+  function hasColor(index, color) {
+    return PALETTE_RGBA[color].every((value, i) => imgData.data[index * 4 + i] === value);
+  }
+
+  async function verifyPixel(check) {
+    if (checking !== check) return;
+    const { index, color } = check;
+    try {
+      const pixels = await loadCanvasSnapshot();
+      if (checking !== check) return;
+      imgData.data.set(PALETTE_RGBA[pixels[index]], index * 4);
+      dirty = true;
+      redraw();
+      if (pixels[index] !== color) showToast("Pixel saved, then changed again", true);
+    } catch {
+      if (checking === check) showToast("Pixel saved, but the board could not refresh");
+    } finally {
+      if (checking === check) checking = null;
+    }
+  }
+
   async function placePixel(x, y, color) {
-    if (placing) return;
+    if (placing) {
+      showToast("Still placing the previous pixel", true);
+      return;
+    }
     if (Date.now() < nextAllowedAt) {
       showToast(`Cooldown active (${((nextAllowedAt - Date.now()) / 1000).toFixed(1)}s left)`);
       return;
     }
     placing = true;
+    tickCooldown();
+    const index = y * BOARD_W + x;
+    const same = hasColor(index, color);
+    const check = { index, color };
+    checking = check;
     try {
       const res = await fetch("/api/pixels", {
         signal: AbortSignal.timeout(15000),
@@ -243,28 +280,38 @@
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        // Only the stream paints. A delayed acknowledgment can describe an older color.
+        showToast(same ? "Saved · already that color" : `Pixel saved at (${x}, ${y})`, true);
+        if (!hasColor(index, color)) {
+          // Only paint a confirmed write if no stream edit or snapshot
+          // touched this pixel during the request.
+          if (live && checking === check && data.x === x && data.y === y && data.color === color) {
+            imgData.data.set(PALETTE_RGBA[color], index * 4);
+            dirty = true;
+            redraw();
+          }
+          checking = check;
+          setTimeout(() => verifyPixel(check), 1500);
+        }
         if (typeof data.cooldown_ms === "number" && data.cooldown_ms > 0) {
           // Small +250ms margin avoids racing server clock/RTT right as "Ready" appears
           nextAllowedAt = Date.now() + data.cooldown_ms + 250;
         }
-        tickCooldown();
       } else if (res.status === 429) {
         const hdrSec = parseInt(res.headers.get("retry-after") || "", 10);
         const waitMs = typeof data.retry_after_ms === "number"
           ? data.retry_after_ms
           : (!Number.isNaN(hdrSec) && hdrSec > 0 ? hdrSec * 1000 : 1000);
         nextAllowedAt = Math.max(nextAllowedAt, Date.now() + waitMs + 150);
-        tickCooldown();
         const label = typeof data.retry_after_ms === "number" ? "Cooldown" : "Rate limited";
         showToast(`${label}: wait ${(waitMs / 1000).toFixed(1)}s`);
       } else {
         showToast(data.message || `Error ${res.status}`);
       }
     } catch (_) {
-      showToast("Network error placing pixel");
+      showToast("Connection lost · could not confirm placement");
     } finally {
       placing = false;
+      tickCooldown();
     }
   }
 
@@ -330,6 +377,8 @@
           const pixels = await loadCanvasSnapshot();
           if (socket.readyState !== WebSocket.OPEN) return;
           for (const [index, color] of pending) pixels[index] = color;
+          live = true;
+          if (placing || (checking && pixels[checking.index] === checking.color)) checking = null;
           pending = null;
           for (let i = 0; i < pixels.length; i++) {
             imgData.data.set(PALETTE_RGBA[pixels[i]], i * 4);
@@ -349,6 +398,7 @@
           if (Array.isArray(batch) && batch.every(validPixel)) {
             for (const [x, y, color] of batch) {
               const index = y * BOARD_W + x;
+              if (checking?.index === index) checking = null;
               if (pending) pending.set(index, color);
               else imgData.data.set(PALETTE_RGBA[color], index * 4);
             }
@@ -363,6 +413,7 @@
         socket.close();
       };
       socket.onclose = () => {
+        live = false;
         clearTimeout(timer);
         socket.onmessage = null;
         retry();
