@@ -41,8 +41,6 @@
   let selectedColor = 4; // black
   let hoverX = -1;
   let hoverY = -1;
-  // Event IDs order updates to one pixel. Other pixels may arrive out of order.
-  const versions = new Float64Array(BOARD_W * BOARD_H);
   let placing = false;
   let nextAllowedAt = 0;
   let dirty = true;
@@ -62,17 +60,12 @@
     toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2600);
   }
 
-  function applyPixel(id, x, y, color) {
-    if (!Number.isSafeInteger(id) || id <= 0 || !Number.isInteger(x) || !Number.isInteger(y) ||
-        x < 0 || x >= BOARD_W || y < 0 || y >= BOARD_H || !Number.isInteger(color) || !PALETTE_RGBA[color]) {
-      throw new Error("Invalid pixel");
-    }
-    const index = y * BOARD_W + x;
-    if (id <= versions[index]) return;
-    versions[index] = id;
-    imgData.data.set(PALETTE_RGBA[color], index * 4);
-    dirty = true;
-    redraw();
+  function validPixel(pixel) {
+    if (!Array.isArray(pixel) || pixel.length !== 3) return false;
+    const [x, y, color] = pixel;
+    return Number.isInteger(x) && x >= 0 && x < BOARD_W &&
+      Number.isInteger(y) && y >= 0 && y < BOARD_H &&
+      Number.isInteger(color) && color >= 0 && color < PALETTE.length;
   }
 
   function mod(n, m) {
@@ -250,7 +243,7 @@
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        applyPixel(data.event_id, x, y, color);
+        // Only the stream paints. A delayed acknowledgment can describe an older color.
         if (typeof data.cooldown_ms === "number" && data.cooldown_ms > 0) {
           // Small +250ms margin avoids racing server clock/RTT right as "Ready" appears
           nextAllowedAt = Date.now() + data.cooldown_ms + 250;
@@ -276,24 +269,14 @@
   }
 
   async function loadCanvasSnapshot() {
-    const res = await fetch("/api/canvas", { cache: "no-store", signal: AbortSignal.timeout(10000) });
+    const res = await fetch("/api/canvas", { cache: "no-store", headers: { "Cache-Control": "no-cache" },
+      signal: AbortSignal.timeout(10000) });
     if (!res.ok) throw new Error("Canvas unavailable");
-    const header = res.headers.get("x-pixelpage-cursor");
-    const cursor = Number(header);
     const pixels = new Uint8Array(await res.arrayBuffer());
-    if (!header || !Number.isSafeInteger(cursor) || cursor < 0 ||
-        pixels.length !== versions.length || pixels.some(c => c >= PALETTE.length)) {
+    if (pixels.length !== BOARD_W * BOARD_H || pixels.some(c => c >= PALETTE.length)) {
       throw new Error("Invalid snapshot");
     }
-    // A snapshot is authoritative even after retention resets the cursor to zero.
-    // Placements committed after it are replayed by the new stream.
-    versions.fill(cursor);
-    for (let i = 0; i < pixels.length; i++) {
-      imgData.data.set(PALETTE_RGBA[pixels[i]], i * 4);
-    }
-    dirty = true;
-    redraw();
-    return cursor;
+    return pixels;
   }
 
   async function loadCooldown() {
@@ -316,17 +299,18 @@
   let backoff = 500;
   function retry() {
     setStatus("error", "Reconnecting...");
-    setTimeout(connect, backoff);
+    setTimeout(connect, backoff * (0.5 + Math.random() / 2));
     backoff = Math.min(10000, backoff * 2);
   }
 
-  // One snapshot and one stream at a time, including after a server resync.
-  async function connect() {
+  // Subscribe before requesting a fresh board. Keep at most one update per
+  // coordinate until the snapshot arrives, including updates to color zero.
+  function connect() {
     setStatus("", "Connecting...");
     try {
-      const cursor = await loadCanvasSnapshot();
+      let pending = new Map();
       const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-      const socket = new WebSocket(`${protocol}//${location.host}/ws/pixels?after=${cursor}`);
+      const socket = new WebSocket(`${protocol}//${location.host}/ws/pixels?stream=1`);
       let timer = setTimeout(() => socket.close(), 10000);
       async function stats() {
         try {
@@ -340,17 +324,38 @@
         } catch { /* Stats are optional while the stream is live. */ }
         if (socket.readyState === WebSocket.OPEN) timer = setTimeout(stats, 4000);
       }
-      socket.onopen = () => {
+      socket.onopen = async () => {
         clearTimeout(timer);
-        backoff = 500;
-        setStatus("live", "Live");
-        stats();
+        try {
+          const pixels = await loadCanvasSnapshot();
+          if (socket.readyState !== WebSocket.OPEN) return;
+          for (const [index, color] of pending) pixels[index] = color;
+          pending = null;
+          for (let i = 0; i < pixels.length; i++) {
+            imgData.data.set(PALETTE_RGBA[pixels[i]], i * 4);
+          }
+          dirty = true;
+          redraw();
+          backoff = 500;
+          setStatus("live", "Live");
+          stats();
+        } catch {
+          if (socket.readyState === WebSocket.OPEN) socket.close();
+        }
       };
       socket.onmessage = (event) => {
         try {
           const batch = JSON.parse(event.data);
-          if (Array.isArray(batch)) {
-            for (const [id, x, y, color] of batch) applyPixel(id, x, y, color);
+          if (Array.isArray(batch) && batch.every(validPixel)) {
+            for (const [x, y, color] of batch) {
+              const index = y * BOARD_W + x;
+              if (pending) pending.set(index, color);
+              else imgData.data.set(PALETTE_RGBA[color], index * 4);
+            }
+            if (!pending) {
+              dirty = true;
+              redraw();
+            }
             return;
           }
         } catch { /* Recover a malformed batch like a resync request. */ }
@@ -359,6 +364,7 @@
       };
       socket.onclose = () => {
         clearTimeout(timer);
+        socket.onmessage = null;
         retry();
       };
     } catch {

@@ -10,11 +10,56 @@ from aiohttp.test_utils import TestServer
 
 
 class Worker(unittest.IsolatedAsyncioTestCase):
-    def test_late_response_and_unordered_batch(self):
-        board, versions = bytearray(2), [0, 0]
-        for event in [(10, 0, 0, 6), (8, 1, 0, 3), (9, 0, 0, 4)]:
-            bots.apply_event(board, versions, event)
-        self.assertEqual(list(board), [6, 3])
+    def test_stream_order_and_invalid_pixels(self):
+        board = bytearray(2)
+        for event in [(0, 0, 6), (1, 0, 3), (0, 0, 4)]:
+            bots.apply_event(board, event)
+        self.assertEqual(list(board), [4, 3])
+        for event in [(10, 0, 0, 1), (0, 0, 32), (-1, 0, 1), (True, 0, 1)]:
+            with self.assertRaises(ValueError):
+                bots.apply_event(board, event)
+
+    async def test_mirror_keeps_updates_during_snapshot(self):
+        ready = asyncio.Event()
+        board = bytearray(512 * 512)
+        stream_open = asyncio.Event()
+        sent = asyncio.Event()
+        requested = asyncio.Event()
+
+        async def stream(request):
+            self.assertEqual(request.query.get("stream"), "1")
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            stream_open.set()
+            await requested.wait()
+            await ws.send_json([[0, 0, 3], [0, 0, 7]])
+            sent.set()
+            async for _ in ws:
+                pass
+            return ws
+
+        async def canvas(request):
+            self.assertTrue(stream_open.is_set())
+            self.assertEqual(request.headers.get("Cache-Control"), "no-cache")
+            requested.set()
+            await sent.wait()
+            return web.Response(body=bytes([2]) * len(board))
+
+        app = web.Application()
+        app.add_routes([web.get("/api/canvas", canvas), web.get("/ws/pixels", stream)])
+        async with TestServer(app) as server:
+            async with bots.aiohttp.ClientSession(base_url=server.make_url("/")) as client:
+                worker = asyncio.create_task(bots.mirror(client, board, ready))
+                try:
+                    async with asyncio.timeout(3):
+                        await ready.wait()
+                        while board[0] != 7:
+                            await asyncio.sleep(.01)
+                    self.assertEqual(board[1], 2)
+                finally:
+                    worker.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await worker
 
     async def test_unreachable_address_does_not_hide_visitors(self):
         async def metrics(request):
@@ -70,6 +115,7 @@ class Worker(unittest.IsolatedAsyncioTestCase):
 
         async def stream(request):
             sockets.add(request.transport)
+            self.assertEqual(request.query.get("stream"), "1")
             ws = web.WebSocketResponse()
             await ws.prepare(request)
             sessions.append(request.headers["X-Forwarded-For"])

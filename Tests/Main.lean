@@ -5,7 +5,7 @@ import PixelPage.Serve
 import Tests.Service
 
 /-!
-`lake test`: builds all 16 kernel-proved theorems and their axiom gate, runs comprehensive
+`lake test`: builds the kernel-proved theorems and their axiom gate, runs comprehensive
 `Http.Loopback` tests (HTTP, CSRF, chunk boundaries, multi-actor cooldown time advancement,
 `TrustedProxyConfig` anti-spoofing, IPv6 `/64` grouping, `RateLimitPolicy` token buckets,
 retention prunes, WebSocket delta + `resync`, migrations), runs live `--memory` and optional
@@ -120,7 +120,21 @@ def loopbackCore : IO (List (String × Bool)) := do
       let (_, conn', _) := conn.send lb2 (.text "hello")
       hasDelta && conn'.closed && conn'.closeCode == some 1003
     | .error _ => false
+  -- A stale notification names the key. Only the current row supplies its color.
+  let (lb3, stream) := lb1.connectWs (wsUpgradeReq [("stream", "1")] testOrigin)
+  let streamOk := match stream with
+    | .ok (conn, []) =>
+      let key := Db.Change.ofKey pixels.table [.int 10250]
+      let old := Db.Change.ofRow pixels.table [.int 10250, .int 4]
+      let (_, _, frames, _) := lb3.pollChanges {} {} [conn]
+        (.commit (Db.Version.ofCount 1) [old, key])
+      let (_, _, lost, _) := lb3.pollChanges {} {} [conn] (.lost (Db.Version.ofCount 2))
+      match frames, lost with
+      | [[.text update]], [[.text retry]] => update == "[[10,20,7]]" && shows retry "resync"
+      | _, _ => false
+    | _ => false
   return httpResults ++ [
+    ("pixelpage: board stream coalesces duplicate keys, reads current color and fails closed on loss", streamOk),
     ("pixelpage: WebSocket /ws/pixels rejects cross-origin upgrade with 403",
       match wsBadOrigin with | .error r => r.status == 403 | .ok _ => false),
     ("pixelpage: WebSocket /ws/pixels delivers delta batch on connect and closes 1003 on client frame",
@@ -217,8 +231,8 @@ def loopbackDeep : IO (List (String × Bool)) := do
   let pruneOk := ev1Id == 1 && ev2Id == 2 && prunedEv == 1 && prunedCd == 1
     && (db4.pixel_events.get ev1Id).isNone && (db4.pixel_events.get ev2Id).isSome
     && (db4.cooldowns.get "ip:1.1.1.1").isNone && (db4.cooldowns.get "ip:2.2.2.2").isSome
-    && (db4.chunks.get (chunkIdOf ⟨10, by decide⟩ ⟨10, by decide⟩)).isSome
-    && (db4.chunks.get (chunkIdOf ⟨20, by decide⟩ ⟨20, by decide⟩)).isSome
+    && (db4.pixels.get (pixelId ⟨10, by decide⟩ ⟨10, by decide⟩)).isSome
+    && (db4.pixels.get (pixelId ⟨20, by decide⟩ ⟨20, by decide⟩)).isSome
   -- WebSocket ?after=1 (pruned) must emit {"resync":true}; ?after=2 (present) must not
   let lbPruned := Http.Loopback.ofSchema (Web.router config {} testOrigin false) (cmdHandler config).run db4
   let (_, wsStale) := lbPruned.connectWs (wsUpgradeReq [("after", toString ev1Id)] testOrigin)
@@ -231,7 +245,20 @@ def loopbackDeep : IO (List (String × Bool)) := do
     | .error _ => false
   let resyncOk := staleResync && freshNoResync
 
+  let backlog (n : Nat) : Bool :=
+    let events := (List.range n).map fun i =>
+      let id := Int64.ofNat (i + 1)
+      (id, ({ id, x := 1, y := 1, color := 1, placed_at_ms := 1 } : PixelEvent))
+    let state := { PixelPageDb.empty with pixel_events := .ofList events }
+    let board := Http.Loopback.ofSchema (Web.router config {} testOrigin false) (cmdHandler config).run state
+    match (board.connectWs (wsUpgradeReq [("after", "0")] testOrigin)).2 with
+    | .ok (_, [.text msg]) =>
+      if n == 1024 then shows msg "[1024,1,1,1]" else shows msg "\"resync\":true"
+    | _ => false
+
   return [
+    ("pixelpage: WebSocket returns 1,024 events and requests resync at 1,025",
+      backlog 1024 && backlog 1025),
     ("pixelpage: all 9 chunk-boundary/corner coords round-trip through materializeCanvas without neighbor corruption",
       cornersOk),
     ("pixelpage: multi-actor cooldown isolation and exact boundary timing (5999ms=429, 6000ms=200)",
@@ -242,7 +269,7 @@ def loopbackDeep : IO (List (String × Bool)) := do
       writeRlOk),
     ("pixelpage: globalRateLimit enforces burst 320 per IP in RAM",
       globalRlOk),
-    ("pixelpage: pruneEventsBefore and pruneCooldownsBefore delete old rows while preserving recent rows and chunks",
+    ("pixelpage: pruneEventsBefore and pruneCooldownsBefore delete old rows while preserving recent rows and pixels",
       pruneOk),
     ("pixelpage: WebSocket /ws/pixels emits {\"resync\":true} for pruned cursor and stays quiet for live cursor",
       resyncOk) ]
@@ -272,6 +299,19 @@ def served : IO (List (String × Bool)) := do
     | none => false
   return [("pixelpage: Serve.app serves --memory, places pixel, and materializes 512×512 canvas",
     exit == 0 && ok)]
+
+/-- Apply the shipped operations to a legacy row with the last pixel set.
+An absent pixel stays blank. Unrelated durable state survives. -/
+def migrationTest : IO (List (String × Bool)) := do
+  let bytes := ByteArray.mk (Array.replicate 255 0 |>.push 31)
+  let old : Db.Sql.State := { tables := [
+    ("chunks", [[.int 1023, .bytes bytes, .int 5]]),
+    ("cooldowns", [[.text "actor", .int 7]]),
+    ("pixel_events", [[.int 42, .int 511, .int 511, .int 31, .int 5]])] }
+  let next := (migrations.drop 1).foldl (fun state migration => migration.apply state) old
+  return [("pixel migration: row-major id, sparse zeros, event and cooldown retention",
+    next.rows "pixels" == [[.int 262143, .int 31]] && !next.holds "chunks" &&
+    next.rows "cooldowns" == old.rows "cooldowns" && next.rows "pixel_events" == old.rows "pixel_events")]
 
 /-! ## 4. Real PostgreSQL integration suite (runs when `PIXELPAGE_TEST_DATABASE_URL` is set) -/
 
@@ -319,6 +359,6 @@ def main (args : List String) : IO UInt32 := do
   if let some find := Find.command args searches then return ← find
   Testing.run args
     [ .build "the proofs and their axiom gate" ["Proofs.Axioms"],
-      .tests [loopbackCore, loopbackDeep, served, postgresSuite],
+      .tests [loopbackCore, loopbackDeep, served, migrationTest, postgresSuite],
       .checks [modelCheck],
       .searches searches ]

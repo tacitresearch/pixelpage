@@ -71,6 +71,7 @@ structure Setup where
   trustedCidrs : TrustedCidrs
   metricsToken : Option String := none
   dbPoolMax : PoolMax := defaultPoolMax
+  connectionsMax : Nat := 8192
 
 open Environment in
 /-- The `Environment.Reader` for `pixelpage`: `pixelpage --env-example` prints every variable it
@@ -87,6 +88,8 @@ def setup : Reader Setup := do
   let metricsToken := if metricsTokRaw.trimAscii.toString.isEmpty then none else some metricsTokRaw.trimAscii.toString
   let dbPoolMax ← get "PIXELPAGE_DB_POOL_MAX" defaultPoolMax
     (doc := "Maximum PostgreSQL connection pool size (1 to 256; default 24).")
-  return { env, config := { cooldownMs }, trustedCidrs, metricsToken, dbPoolMax }
+  let connectionsMax ← get "PIXELPAGE_CONNECTIONS_MAX" 8192
+    (doc := "Server socket budget including HTTP and WebSocket connections (default 8192).")
+  return { env, config := { cooldownMs }, trustedCidrs, metricsToken, dbPoolMax, connectionsMax }
 
 end PixelPage

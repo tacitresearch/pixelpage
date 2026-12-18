@@ -5,7 +5,7 @@ Zero-dependency asyncio stress-test harness for PixelPage (Lean on Lanes).
 Simulates N concurrent WebSocket viewers on `/ws/pixels` and M concurrent pixel
 writers hitting `POST /api/pixels` (with simulated distinct X-Forwarded-For IPs
 when testing against a server with PIXELPAGE_TRUSTED_CIDRS enabled, or hot-spot
-chunk contention testing).
+pixel contention testing).
 
 Usage:
   python3 scripts/loadtest.py --url http://127.0.0.1:8080 --viewers 50 --writers 10 --duration 15
@@ -77,5 +77,5 @@ if __name__ == "__main__":
     p.add_argument("--viewers", type=int, default=50)
     p.add_argument("--writers", type=int, default=10)
     p.add_argument("--duration", type=int, default=10)
-    p.add_argument("--hotspot", action="store_true", help="Target a single 16x16 chunk to stress SERIALIZABLE retries")
+    p.add_argument("--hotspot", action="store_true", help="Target a 16x16 region to stress SERIALIZABLE retries")
     asyncio.run(main_async(p.parse_args()))

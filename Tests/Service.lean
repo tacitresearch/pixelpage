@@ -46,13 +46,12 @@ def modelCheck : IO Testing.Result := do
 
 /-- Candidate databases for `Find.Db` counterexample search. -/
 def candidateDbs : List PixelPageDb :=
-  let validChunk : ChunkRow :=
-    { chunk_id := 0, pixels := setChunkPixel emptyChunkBytes 0 ⟨3, by decide⟩, updated_at_ms := 0 }
+  let sample : PixelRow := { id := 0, color := 3 }
   let cd0 : CooldownRow := { actor_key := "ip:1.2.3.4", last_placed_ms := 0 }
   [ PixelPageDb.empty
-  , { PixelPageDb.empty with chunks := TableMap.empty.upsert 0 validChunk }
+  , { PixelPageDb.empty with pixels := TableMap.empty.upsert 0 sample }
   , { PixelPageDb.empty with
-      chunks := TableMap.empty.upsert 0 validChunk
+      pixels := TableMap.empty.upsert 0 sample
       cooldowns := TableMap.empty.upsert "ip:1.2.3.4" cd0 } ]
 
 /-- Candidate placement inputs covering corners and multiple actors. -/
@@ -71,7 +70,7 @@ def searches : List Find.Search :=
     requests := candidateInputs
     kinds := ["placePixel"]
     kind := fun _ => "placePixel"
-    showState := fun db => [s!"chunks={db.chunks.entries.length}, events={db.pixel_events.entries.length}"]
+    showState := fun db => [s!"pixels={db.pixels.entries.length}, events={db.pixel_events.entries.length}"]
   }
   [problem.toSearch "every placePixel command preserves ValidBoard"]
 
