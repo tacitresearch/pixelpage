@@ -83,9 +83,14 @@ class Artists(unittest.TestCase):
             self.assertTrue(y <= 11 < y+8)
 
     def generate(self, artist, place, tier, replies, role="new", occupied=None):
-        with patch.object(bots, "cast_artist", return_value=(artist, role, place, tier)), \
+        with patch.object(bots, "approve_sprite", return_value=True) as review, \
+             patch.object(bots, "cast_artist", return_value=(artist, role, place, tier)), \
              patch.object(bots, "_openai_json_post", side_effect=replies) as post:
             mural, _, _ = bots.generate_ai_mural_sync("", [self.last], occupied or set(), self.board.tobytes())
+            if artist.action == "rainbow vandal" or bots.wants_tag(artist):
+                review.assert_not_called()
+            else:
+                review.assert_called_once_with("", mural.bitmap, mural.w, mural.h)
             return mural, post
 
     def test_overlays(self):

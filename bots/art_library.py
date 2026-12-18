@@ -32,6 +32,8 @@ class Library:
             );
             CREATE INDEX IF NOT EXISTS oldest ON art(last_used);
             CREATE TABLE IF NOT EXISTS seed(attempt INTEGER PRIMARY KEY, art INTEGER);
+            CREATE TRIGGER IF NOT EXISTS forget_deleted_seed AFTER DELETE ON art
+            BEGIN UPDATE seed SET art=NULL WHERE art=OLD.id; END;
             CREATE TABLE IF NOT EXISTS attempts (started REAL NOT NULL);
         """)
 
@@ -103,8 +105,8 @@ def remix(row, profile):
 
 
 # A reservation survives crashes and covers failures too. At standard Luna rates
-# ($0.10/M input and $0.50/M output), 4096 input and 8192 completion tokens
-# cost under $0.005. Reserve $0.01 per attempt and stop after 5000 attempts.
+# ($0.10/M input and $0.50/M output), 8192 combined input and 9216 completion tokens
+# for generation and review cost under $0.006. Reserve $0.01 per attempt and stop after 5000 attempts.
 SEED_TARGET = 2000
 MAX_ATTEMPTS = 5000
 
@@ -112,6 +114,6 @@ MAX_ATTEMPTS = 5000
 def reserve_seed(db, target):
     # One producer, at most four parallel requests. Commit before sending any.
     with db:
-        attempts, done = db.execute("SELECT count(*), count(art) FROM seed").fetchone()
+        attempts, done = db.execute("SELECT count(*), count(a.id) FROM seed s LEFT JOIN art a ON a.id=s.art").fetchone()
         count = min(4, min(target, SEED_TARGET) - done, MAX_ATTEMPTS - attempts)
         return [db.execute("INSERT INTO seed DEFAULT VALUES").lastrowid for _ in range(count)]

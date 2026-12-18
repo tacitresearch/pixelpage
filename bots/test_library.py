@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tempfile
 import unittest
@@ -79,13 +80,51 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(Counter(theme for theme, _, _ in briefs[:100]), bots.THEMES)
         self.assertEqual(len({subject for _, subject, _ in briefs[:100]}), 100)
 
-    def test_seed_only_uses_capped_text_request(self):
+    def test_deleted_seed_frees_target_but_never_refunds_attempt(self):
+        reserve_seed(self.library.db, 1)
+        key = self.library.save(self.entry, self.data, 0, 1)
+        self.library.db.execute("DELETE FROM art WHERE id=?", (key,))
+        self.library.save(self.entry, self.data, 0)
+        self.assertEqual(reserve_seed(self.library.db, 1), [2])
+
+    def test_solid_block_fails_before_review(self):
+        bitmap = bytes([CLEAR, 29, 29, 29, CLEAR, 4, 29, 29, 29, 7, 6, 0, 4, 7, 6])
+        with patch.object(bots, "_openai_json_post") as post:
+            self.assertFalse(bots.approve_sprite("test", bitmap, 5, 3))
+            post.assert_not_called()
+
+    def test_review_requires_explicit_approval(self):
+        for verdict in ({}, {"subject":"owl", "recognizable":True, "well_drawn":False},
+                        {"subject":"owl", "recognizable":"false", "well_drawn":True}):
+            response = {"choices": [{"message": {"content": json.dumps(verdict)}}]}
+            with patch.object(bots, "_openai_json_post", return_value=response) as post:
+                self.assertFalse(bots.approve_sprite("test", bytes(range(9)), 3, 3))
+                post.assert_called_once()
+
+    def test_rejected_or_failed_review_never_enters_library(self):
         plan = {"name": "robot", "grid": ["KRYG"*6]*24}
         response = {"choices": [{"message": {"content": json.dumps(plan)}}]}
-        with patch.object(bots, "_openai_json_post", return_value=response) as post:
+        with patch.object(bots, "_openai_json_post", return_value=response), \
+             patch.object(bots, "approve_sprite", side_effect=[False, TimeoutError()]), \
+             patch.object(bots.asyncio, "sleep"), patch("art_library.MAX_ATTEMPTS", 2):
+            asyncio.run(bots.populate(self.library, "test", 1))
+        self.assertEqual(self.library.count(), 0)
+        self.assertEqual(reserve_seed(self.library.db, 1), [3])
+
+    def test_seed_and_blind_review_are_capped(self):
+        plan = {"name": "robot", "grid": ["KRYG"*6]*24}
+        response = {"choices": [{"message": {"content": json.dumps(plan)}}]}
+        verdict = {"subject":"mech", "recognizable":True, "well_drawn":True}
+        review = {"choices": [{"message": {"content": json.dumps(verdict)}}]}
+        with patch.object(bots, "_openai_json_post", side_effect=[response, review]) as post:
             entry, bitmap = bots.make_seed("test", 17, [])
-        post.assert_called_once()
-        body = post.call_args.args[2]
+        self.assertEqual(post.call_count, 2)
+        judge = post.call_args.args[2]
+        self.assertEqual(judge["max_completion_tokens"], 1024)
+        content = judge["messages"][0]["content"]
+        self.assertNotIn("robot", content[0]["text"])
+        self.assertTrue(content[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+        body = post.call_args_list[0].args[2]
         self.assertEqual(body["model"], "gpt-6-luna")
         self.assertEqual(body["max_completion_tokens"], 8192)
         self.assertEqual(len(bitmap), entry.w * entry.h)
