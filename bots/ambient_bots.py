@@ -1,22 +1,5 @@
 #!/usr/bin/env python3
-"""
-PixelPage r/place Faction War + Autonomous OpenAI Mural Director.
-
-Runs as a companion worker inside Railway (`pixelpage-bots`), talking to `pixelpage` over
-Railway's private network ($0 egress).
-
-Features:
-  - Live 512x512 board mirror (`GET /api/canvas` + `/ws/pixels` delta stream) so bots only spend
-    cooldowns on pixels that differ from their faction's blueprint, and actively defend/repair
-    damaged murals when rivals, the Void, or humans paint over them.
-  - Three starter pieces and an autonomous director with returning artists, live placement,
-    native pixel grids, bitmap lettering, rainbow raids and palette-quantized image generation.
-  - Strict cost & idle guardrails:
-      - Sleeps completely (0 OpenAI calls, 0 writes/sec) when 0 real humans are connected.
-      - Hard caps on AI mural generations (`MAX_AI_MURALS_PER_HOUR`, `MAX_AI_MURALS_PER_DAY`).
-      - Scales active bots smoothly to `max(0, BOT_TARGET - real_humans)` while obeying the real
-        5-second per-IP cooldown through `POST /api/pixels`.
-"""
+"""Pixelpage mural director. One live mirror and bounded HTTP pool per awake period."""
 
 import asyncio
 import base64
@@ -28,14 +11,15 @@ import random
 import re
 import signal
 import socket
-import struct
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
+from weakref import WeakSet
 
+import aiohttp
 from PIL import Image, ImageDraw
+from yarl import URL
 
 BOARD_W = 512
 BOARD_H = 512
@@ -118,7 +102,6 @@ def quantize_image_to_palette(
     target_w: int,
     target_h: int,
     transparent: bool = False,
-    border: bool = False,
 ) -> tuple[list[tuple[int, int, int]], int, int]:
     """Resize `img` to fit within (target_w, target_h) and Floyd-Steinberg dither to the 32-color palette.
 
@@ -136,30 +119,24 @@ def quantize_image_to_palette(
             rgba = rgba.crop(bbox)
         src_w, src_h = rgba.size
         scale = min(target_w / max(1, src_w), target_h / max(1, src_h))
-        w = max(1, min(target_w, int(round(src_w * scale))))
-        h = max(1, min(target_h, int(round(src_h * scale))))
+        w = max(1, min(target_w, round(src_w * scale)))
+        h = max(1, min(target_h, round(src_h * scale)))
         im = rgba.resize((w, h), Image.Resampling.BOX)
-        px = im.load()
-        mask = [[px[x, y][3] >= 128 for x in range(w)] for y in range(h)]
-        buf = [[[float(px[x, y][0]), float(px[x, y][1]), float(px[x, y][2])] for x in range(w)] for y in range(h)]
     else:
         w, h = target_w, target_h
         im = img.convert("RGB").resize((w, h), Image.Resampling.BOX)
-        px = im.load()
-        mask = [[True for _ in range(w)] for _ in range(h)]
-        buf = [[[float(px[x, y][0]), float(px[x, y][1]), float(px[x, y][2])] for x in range(w)] for y in range(h)]
+    px = im.load()
+    mask = [[not transparent or px[x, y][3] >= 128 for x in range(w)] for y in range(h)]
+    buf = [[list(px[x, y][:3]) for x in range(w)] for y in range(h)]
 
     out: list[tuple[int, int, int]] = []
     for y in range(h):
         for x in range(w):
             if not mask[y][x]:
                 continue
-            if border and (x == 0 or y == 0 or x == w - 1 or y == h - 1):
-                out.append((x, y, 4))
-                continue
-            r = max(0, min(255, int(round(buf[y][x][0]))))
-            g = max(0, min(255, int(round(buf[y][x][1]))))
-            b = max(0, min(255, int(round(buf[y][x][2]))))
+            r = max(0, min(255, round(buf[y][x][0])))
+            g = max(0, min(255, round(buf[y][x][1])))
+            b = max(0, min(255, round(buf[y][x][2])))
             ci = nearest_palette_idx(r, g, b)
             out.append((x, y, ci))
             pr, pg, pb = PALETTE_RGB[ci]
@@ -179,15 +156,9 @@ def quantize_image_to_palette(
 def render_board_screenshot_b64(board_bytes: bytes) -> str:
     """Render the live 512x512 board to a PNG data URI with subtle coordinate gridlines
     (0, 128, 256, 384) so the multimodal AI director can visually inspect the canvas."""
-    rgb = bytearray(BOARD_W * BOARD_H * 3)
-    pal = PALETTE_RGB
-    for i, ci in enumerate(board_bytes):
-        r, g, b = pal[ci & 31]
-        j = i * 3
-        rgb[j] = r
-        rgb[j + 1] = g
-        rgb[j + 2] = b
-    im = Image.frombytes("RGB", (BOARD_W, BOARD_H), bytes(rgb))
+    im = Image.frombytes("P", (BOARD_W, BOARD_H), board_bytes)
+    im.putpalette(bytes(channel for rgb in PALETTE_RGB for channel in rgb))
+    im = im.convert("RGB")
     draw = ImageDraw.Draw(im)
     # Subtle coordinate gridlines every 128px with legible labels
     for g in (128, 256, 384):
@@ -203,7 +174,7 @@ def render_board_screenshot_b64(board_bytes: bytes) -> str:
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-@dataclass
+@dataclass(eq=False)
 class Faction:
     name: str
     x0: int
@@ -212,9 +183,7 @@ class Faction:
     h: int
     pixels: list[tuple[int, int, int]]  # absolute (x, y, color)
     priority: int = 10  # higher = more bots assigned
-    created_at: float = field(default_factory=time.monotonic)
     is_ai: bool = False
-    mode: str = "scene"
     num_squads: int = 1  # 1..5 coordinated agent teams splitting this piece spatially
     outline_pixels: list[tuple[int, int, int]] = field(default_factory=list, repr=False)
     fill_pixels: list[tuple[int, int, int]] = field(default_factory=list, repr=False)
@@ -287,412 +256,25 @@ def make_banner(name: str, text: str, x0: int, y0: int, bg: int, fg: int, border
     for y in range(h):
         grid[y][0] = border
         grid[y][w - 1] = border
-    # Render crisp pixel typography with 1px drop shadow
-    for ci, ch in enumerate(text.upper()):
-        glyph = FONT_5X7.get(ch, FONT_5X7[" "])
-        gx0 = pad_x + ci * char_w
-        for gy, row in enumerate(glyph):
-            for gx, bit in enumerate(row):
-                if bit == "X":
-                    for dy in range(scale):
-                        for dx in range(scale):
-                            px = gx0 + gx * scale + dx
-                            py = pad_y + gy * scale + dy
-                            if 1 <= px + 1 < w - 1 and 1 <= py + 1 < h - 1 and bg != 4:
-                                grid[py + 1][px + 1] = 4
-                    for dy in range(scale):
-                        for dx in range(scale):
-                            px = gx0 + gx * scale + dx
-                            py = pad_y + gy * scale + dy
-                            if 1 <= px < w - 1 and 1 <= py < h - 1:
-                                grid[py][px] = fg
+    for x, y, _ in draw_tag(text, fg):
+        for dy in range(scale):
+            for dx in range(scale):
+                px, py = pad_x + x * scale + dx, pad_y + y * scale + dy
+                grid[py + 1][px + 1] = 4
+                grid[py][px] = fg
     pixels = [((x0 + x) % BOARD_W, (y0 + y) % BOARD_H, grid[y][x]) for y in range(h) for x in range(w)]
     return Faction(name=name, x0=x0, y0=y0, w=w, h=h, pixels=pixels, priority=priority)
-
-
-def make_flag(name: str, x0: int, y0: int, w: int, h: int, stripes: list[int], vertical: bool = False, emblem: str = "", priority: int = 8) -> Faction:
-    pixels = []
-    n = len(stripes)
-    for y in range(h):
-        for x in range(w):
-            if x == 0 or y == 0 or x == w - 1 or y == h - 1:
-                c = 4
-            elif vertical:
-                c = stripes[min(n - 1, (x * n) // w)]
-            else:
-                c = stripes[min(n - 1, (y * n) // h)]
-            if emblem == "star":
-                dx, dy = abs(x - w // 2), abs(y - h // 2)
-                if dx + dy <= min(w, h) // 5 or (dx <= 2 and dy <= min(w, h) // 4) or (dy <= 2 and dx <= min(w, h) // 4):
-                    c = 9
-            elif emblem == "sun":
-                if (x - w // 2) ** 2 + (y - h // 2) ** 2 <= (min(w, h) // 4) ** 2:
-                    c = 6
-            elif emblem == "heart":
-                nx = (x - w / 2) / (min(w, h) * 0.28)
-                ny = -(y - h / 2) / (min(w, h) * 0.28)
-                if (nx * nx + ny * ny - 1) ** 3 - nx * nx * ny * ny * ny <= 0:
-                    c = 6
-            pixels.append(((x0 + x) % BOARD_W, (y0 + y) % BOARD_H, c))
-    return Faction(name=name, x0=x0, y0=y0, w=w, h=h, pixels=pixels, priority=priority)
-
-
-def make_skyline_mural(x0: int, y0: int, w: int = 96, h: int = 64) -> Faction:
-    """Crisp pixel-art neon night skyline with moon, stars, and lit windows."""
-    rng = random.Random(101)
-    grid = [[20 for _ in range(w)] for _ in range(h)]
-    # Night sky gradient (indigo -> purple -> dark blue)
-    for y in range(h):
-        col = 20 if y < h // 3 else (23 if y < (2 * h) // 3 else 17)
-        for x in range(w):
-            grid[y][x] = col
-    # Stars
-    for _ in range(45):
-        sx, sy = rng.randint(2, w - 3), rng.randint(2, h // 2)
-        grid[sy][sx] = 10 if rng.random() < 0.7 else 0
-    # Crescent moon
-    mx, my = w - 20, 14
-    for y in range(max(1, my - 8), min(h - 1, my + 9)):
-        for x in range(max(1, mx - 8), min(w - 1, mx + 9)):
-            if (x - mx) ** 2 + (y - my) ** 2 <= 42 and (x - (mx + 4)) ** 2 + (y - (my - 2)) ** 2 > 34:
-                grid[y][x] = 9
-    # Buildings
-    bx = 2
-    while bx < w - 4:
-        bw = rng.randint(7, 14)
-        bh = rng.randint(18, 42)
-        bcol = rng.choice([4, 3, 20])
-        for y in range(h - bh, h - 1):
-            for x in range(bx, min(w - 1, bx + bw)):
-                grid[y][x] = bcol
-        # Lit windows
-        for y in range(h - bh + 2, h - 3, 3):
-            for x in range(bx + 2, min(w - 2, bx + bw - 1), 3):
-                if rng.random() < 0.65:
-                    grid[y][x] = rng.choice([9, 10, 19, 27])
-        bx += bw + rng.randint(0, 2)
-    # Border
-    for x in range(w):
-        grid[0][x] = grid[h - 1][x] = 4
-    for y in range(h):
-        grid[y][0] = grid[y][w - 1] = 4
-    pixels = [((x0 + x) % BOARD_W, (y0 + y) % BOARD_H, grid[y][x]) for y in range(h) for x in range(w)]
-    return Faction(name="Neon Skyline", x0=x0, y0=y0, w=w, h=h, pixels=pixels, priority=20)
-
-
-def make_sunset_mountain_mural(x0: int, y0: int, w: int = 88, h: int = 64) -> Faction:
-    """Synthwave / pixel mountain sunset mural."""
-    grid = [[17 for _ in range(w)] for _ in range(h)]
-    sky_bands = [20, 23, 26, 27, 7, 8, 9]
-    for y in range(h):
-        c = sky_bands[min(len(sky_bands) - 1, (y * len(sky_bands)) // max(1, int(h * 0.68)))]
-        for x in range(w):
-            grid[y][x] = c
-    # Big striped retro sun
-    cx, cy, sr = w // 2, int(h * 0.44), 16
-    for y in range(max(1, cy - sr), min(h - 1, cy + sr + 1)):
-        for x in range(max(1, cx - sr), min(w - 1, cx + sr + 1)):
-            if (x - cx) ** 2 + (y - cy) ** 2 <= sr * sr:
-                if y > cy and (y - cy) % 3 == 0:
-                    continue
-                grid[y][x] = 9 if y < cy else 8
-    # Twin mountain peaks
-    for x in range(1, w - 1):
-        p1 = int(h * 0.78 - max(0, 26 - abs(x - 24)))
-        p2 = int(h * 0.80 - max(0, 32 - abs(x - 62)))
-        peak = min(p1, p2)
-        for y in range(max(1, peak), h - 1):
-            if y - peak < 5 and (abs(x - 24) < 6 or abs(x - 62) < 7):
-                grid[y][x] = 0  # snowcap
-            else:
-                grid[y][x] = 4 if (x + y) % 5 == 0 else 23
-    # Water reflection at bottom
-    for y in range(int(h * 0.78), h - 1):
-        for x in range(1, w - 1):
-            if abs(x - cx) < max(4, 16 - (y - int(h * 0.78))) and y % 2 == 0:
-                grid[y][x] = 9
-            else:
-                grid[y][x] = 17 if (x + y) % 3 else 18
-    for x in range(w):
-        grid[0][x] = grid[h - 1][x] = 4
-    for y in range(h):
-        grid[y][0] = grid[y][w - 1] = 4
-    pixels = [((x0 + x) % BOARD_W, (y0 + y) % BOARD_H, grid[y][x]) for y in range(h) for x in range(w)]
-    return Faction(name="Synthwave Sunset", x0=x0, y0=y0, w=w, h=h, pixels=pixels, priority=20)
-
-
-def make_rocket_mural(x0: int, y0: int, w: int = 56, h: int = 72) -> Faction:
-    """Pixel-art rocket blasting off into space."""
-    rng = random.Random(202)
-    grid = [[4 for _ in range(w)] for _ in range(h)]
-    for y in range(1, h - 1):
-        for x in range(1, w - 1):
-            grid[y][x] = 20 if y < h - 18 else 17
-    for _ in range(40):
-        grid[rng.randint(2, h - 16)][rng.randint(2, w - 3)] = rng.choice([0, 10, 19])
-    cx = w // 2
-    # Rocket body
-    for y in range(12, 48):
-        half_w = min(9, max(1, (y - 10) // 2)) if y < 28 else 9
-        for x in range(cx - half_w, cx + half_w + 1):
-            if y < 22:
-                grid[y][x] = 6  # red nose cone
-            elif x == cx - half_w or x == cx + half_w:
-                grid[y][x] = 2
-            else:
-                grid[y][x] = 0
-    # Porthole window
-    for y in range(28, 36):
-        for x in range(cx - 4, cx + 5):
-            d = (x - cx) ** 2 + (y - 32) ** 2
-            if d <= 16:
-                grid[y][x] = 19 if d <= 9 else 3
-    # Fins
-    for dy in range(12):
-        for dx in range(1, 7):
-            if dx <= dy // 2 + 1:
-                grid[38 + dy][cx - 9 - dx] = 6
-                grid[38 + dy][cx + 9 + dx] = 6
-    # Exhaust flame
-    for y in range(48, h - 2):
-        spread = max(2, 10 - (y - 48) // 2)
-        for x in range(cx - spread, cx + spread + 1):
-            grid[y][x] = 9 if abs(x - cx) < spread // 2 else (7 if (x + y) % 2 == 0 else 8)
-    for x in range(w):
-        grid[0][x] = grid[h - 1][x] = 4
-    for y in range(h):
-        grid[y][0] = grid[y][w - 1] = 4
-    pixels = [((x0 + x) % BOARD_W, (y0 + y) % BOARD_H, grid[y][x]) for y in range(h) for x in range(w)]
-    return Faction(name="Space Rocket", x0=x0, y0=y0, w=w, h=h, pixels=pixels, priority=18)
 
 
 def build_starter_factions() -> list[Faction]:
-    """Only the three hardcoded center pieces (LEAN 4, LANES, rainbow ribbon);
-    everything else on the 512x512 canvas is pure autonomous AI art."""
+    stripes = [6, 7, 9, 12, 18, 23]
+    ribbon = [(x, y + 244, 4 if x in (0, 511) or y in (0, 15) else stripes[y * 6 // 16])
+              for y in range(16) for x in range(512)]
     return [
-        make_flag("Pride-Ribbon", 0, 244, 512, 16, [6, 7, 9, 12, 18, 23], False, "", priority=2),
+        Faction("Pride-Ribbon", 0, 244, 512, 16, ribbon, priority=2),
         make_banner("LEAN 4", "LEAN 4", 190, 212, bg=17, fg=0, scale=3, priority=14),
         make_banner("LANES", "LANES", 206, 254, bg=4, fg=19, scale=2, priority=12),
     ]
-
-
-def resolve_replica_ips(host: str, port: int) -> list[str]:
-    """Resolve all unique IPv6/IPv4 addresses for `host` (e.g. Railway multi-replica internal DNS)."""
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        ips: list[str] = []
-        for info in infos:
-            ip = info[4][0]
-            if ip not in ips:
-                ips.append(ip)
-        return ips or [host]
-    except Exception:
-        return [host]
-
-
-class KeepAlivePool:
-    """Bounded HTTP/1.1 keep-alive connection pool balanced across all replica IPs."""
-
-    def __init__(self, host: str, port: int, size: int):
-        self.host = host
-        self.port = port
-        self.size = size
-        self._queue: asyncio.Queue = asyncio.Queue(maxsize=size)
-        self._open_count = 0
-        self._rr = 0
-        for _ in range(size):
-            self._queue.put_nowait(None)
-
-    @property
-    def open_connections(self) -> int:
-        return self._open_count
-
-    async def _connect(self):
-        ips = await asyncio.to_thread(resolve_replica_ips, self.host, self.port)
-        target_ip = ips[self._rr % len(ips)]
-        self._rr += 1
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(target_ip, self.port), timeout=5.0
-        )
-        self._open_count += 1
-        return (reader, writer)
-
-    async def _close(self, conn):
-        if conn is None:
-            return
-        _, writer = conn
-        self._open_count = max(0, self._open_count - 1)
-        writer.close()
-        try:
-            await writer.wait_closed()
-        except Exception:
-            pass
-
-    async def close_all(self):
-        conns = []
-        while not self._queue.empty():
-            conns.append(self._queue.get_nowait())
-        for c in conns:
-            await self._close(c)
-        for _ in range(self.size):
-            self._queue.put_nowait(None)
-
-    async def request(self, method: str, path: str, headers: dict, body: bytes = b""):
-        conn = await self._queue.get()
-        try:
-            for attempt in range(2):
-                if conn is None:
-                    conn = await self._connect()
-                reader, writer = conn
-                try:
-                    lines = [
-                        f"{method} {path} HTTP/1.1",
-                        f"Host: {self.host}:{self.port}",
-                        "Connection: keep-alive",
-                    ]
-                    for k, v in headers.items():
-                        lines.append(f"{k}: {v}")
-                    if body:
-                        lines.append(f"Content-Length: {len(body)}")
-                    writer.write(("\r\n".join(lines) + "\r\n\r\n").encode() + body)
-                    await writer.drain()
-
-                    head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
-                    status_line = head.split(b"\r\n", 1)[0].decode(errors="replace")
-                    parts = status_line.split(" ", 2)
-                    status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-                    resp_hdrs = {}
-                    for line in head.split(b"\r\n")[1:]:
-                        if b":" in line:
-                            k, v = line.split(b":", 1)
-                            resp_hdrs[k.decode(errors="replace").strip().lower()] = v.decode(
-                                errors="replace"
-                            ).strip()
-                    clen = int(resp_hdrs.get("content-length", "0"))
-                    payload = await asyncio.wait_for(reader.readexactly(clen), timeout=5.0) if clen > 0 else b""
-                    if resp_hdrs.get("connection", "").lower() == "close":
-                        await self._close(conn)
-                        conn = None
-                    return status, resp_hdrs, payload
-                except Exception:
-                    await self._close(conn)
-                    conn = None
-                    if attempt == 1:
-                        raise
-            return 0, {}, b""
-        finally:
-            self._queue.put_nowait(conn)
-
-
-class VoidInvasion:
-    """Continuous multi-front creeping Void (3 simultaneous organic tendrils) that constantly
-    erupts across different quadrants and forces faction defenders into live turf battles."""
-
-    def __init__(self, num_fronts: int = 3):
-        self.rng = random.Random(777)
-        self.num_fronts = num_fronts
-        self.active = False
-        self.fronts: list[dict] = []
-
-    def _spawn_front(self, now: float) -> dict:
-        sx, sy = self.rng.randint(0, BOARD_W - 1), self.rng.randint(0, BOARD_H - 1)
-        return {
-            "frontier": [(sx, sy)],
-            "visited": {(sx, sy)},
-            "started_at": now,
-            "limit": self.rng.randint(800, 1800),
-            "palette": self.rng.choice([(4, 6, 5), (4, 23, 24), (4, 6, 26)]),
-        }
-
-    def maybe_cycle(self):
-        now = time.monotonic()
-        self.active = True
-        while len(self.fronts) < self.num_fronts:
-            self.fronts.append(self._spawn_front(now))
-        for i, fr in enumerate(self.fronts):
-            if not fr["frontier"] or len(fr["visited"]) > fr["limit"] or (now - fr["started_at"] > 30.0):
-                self.fronts[i] = self._spawn_front(now)
-
-    def next_pixel(self) -> tuple[int, int, int] | None:
-        if not self.active or not self.fronts:
-            return None
-        fr = self.fronts[self.rng.randrange(len(self.fronts))]
-        frontier = fr["frontier"]
-        if not frontier:
-            return None
-        idx = self.rng.randrange(len(frontier))
-        x, y = frontier.pop(idx)
-        visited = fr["visited"]
-        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            nx, ny = (x + dx) % BOARD_W, (y + dy) % BOARD_H
-            if (nx, ny) not in visited and self.rng.random() < 0.65:
-                visited.add((nx, ny))
-                frontier.append((nx, ny))
-        c0, c1, c2 = fr["palette"]
-        r = self.rng.random()
-        c = c0 if r < 0.72 else (c1 if r < 0.90 else c2)
-        return (x, y, c)
-
-
-class TurfWarRaids:
-    """Dynamic r/place skirmish events (rainbow roads, rival flag pushes, neon checkerboard waves)
-    that continuously contest live patches of the board so the canvas never sits static."""
-
-    RAINBOW = [6, 7, 8, 9, 12, 18, 21, 24]
-
-    def __init__(self, num_raids: int = 2):
-        self.rng = random.Random(1337)
-        self.num_raids = num_raids
-        self.raids: list[dict] = []
-
-    def _spawn_raid(self, now: float) -> dict:
-        kind = self.rng.choice(["rainbow_road", "stripe_push"])
-        x0 = self.rng.randint(0, BOARD_W - 1)
-        y0 = self.rng.randint(0, BOARD_H - 1)
-        if kind == "rainbow_road":
-            w, h = self.rng.randint(80, 180), self.rng.randint(16, 28)
-            diag = self.rng.choice([-1, 0, 1])
-            return {"kind": kind, "x0": x0, "y0": y0, "w": w, "h": h, "diag": diag, "started_at": now, "ttl": self.rng.uniform(22.0, 36.0)}
-        if kind == "stripe_push":
-            w, h = self.rng.randint(56, 110), self.rng.randint(36, 72)
-            stripes = self.rng.choice([[6, 0, 17], [18, 9], [11, 0, 6], [26, 28, 0, 19, 18], [4, 9, 6]])
-            return {"kind": kind, "x0": x0, "y0": y0, "w": w, "h": h, "stripes": stripes, "started_at": now, "ttl": self.rng.uniform(24.0, 38.0)}
-        # glitch_wave
-        w, h = self.rng.randint(44, 90), self.rng.randint(44, 90)
-        pair = self.rng.choice([(19, 26), (13, 23), (9, 4), (7, 18), (0, 21)])
-        return {"kind": kind, "x0": x0, "y0": y0, "w": w, "h": h, "pair": pair, "started_at": now, "ttl": self.rng.uniform(18.0, 30.0)}
-
-    def maybe_cycle(self):
-        now = time.monotonic()
-        while len(self.raids) < self.num_raids:
-            self.raids.append(self._spawn_raid(now))
-        for i, rd in enumerate(self.raids):
-            if now - rd["started_at"] > rd["ttl"]:
-                self.raids[i] = self._spawn_raid(now)
-
-    def next_pixel(self, board: bytearray) -> tuple[int, int, int] | None:
-        if not self.raids:
-            return None
-        rd = self.raids[self.rng.randrange(len(self.raids))]
-        for _ in range(8):
-            lx = self.rng.randrange(rd["w"])
-            ly = self.rng.randrange(rd["h"])
-            if rd["kind"] == "rainbow_road":
-                x = (rd["x0"] + lx) % BOARD_W
-                y = (rd["y0"] + ly + rd["diag"] * (lx // 3)) % BOARD_H
-                c = self.RAINBOW[(ly * len(self.RAINBOW)) // rd["h"]]
-            elif rd["kind"] == "stripe_push":
-                x = (rd["x0"] + lx) % BOARD_W
-                y = (rd["y0"] + ly) % BOARD_H
-                stripes = rd["stripes"]
-                c = stripes[(ly * len(stripes)) // rd["h"]]
-            else:
-                x = (rd["x0"] + lx) % BOARD_W
-                y = (rd["y0"] + ly) % BOARD_H
-                c = rd["pair"][(lx // 2 + ly // 2) & 1]
-            if board[y * BOARD_W + x] != c:
-                return (x, y, c)
-        return None
 
 
 def _openai_json_post(api_key: str, url: str, body: dict, timeout: float = 90.0) -> dict:
@@ -997,7 +579,7 @@ def generate_ai_mural_sync(
                            f"Use square pixels, {background} background, no watermark."},
                 timeout=90.0)
             im = Image.open(io.BytesIO(base64.b64decode(img_resp["data"][0]["b64_json"])))
-            rel_pixels, w, h = quantize_image_to_palette(im, w, h, transparent=mode == "cutout", border=False)
+            rel_pixels, w, h = quantize_image_to_palette(im, w, h, transparent=mode == "cutout")
 
     # Sparse overlays (especially diagonal rainbows) can miss their subject even
     # when the bounding box overlaps. Align a painted pixel with the nearest ink.
@@ -1032,7 +614,7 @@ def generate_ai_mural_sync(
         num_squads = random.choices([4, 5], weights=[0.45, 0.55], k=1)[0]
 
     # Worker share scales cleanly with sqrt(pixel_count) so tiny icons get ~1/6th the bots of a large mural
-    prio = max(6, min(68, int(round(math.sqrt(max(1, len(abs_pixels))) * 0.85)) + num_squads * 2))
+    prio = max(6, min(68, round(math.sqrt(max(1, len(abs_pixels))) * 0.85) + num_squads * 2))
     fac = Faction(
         name=f"AI:{name}",
         x0=x0,
@@ -1042,46 +624,88 @@ def generate_ai_mural_sync(
         pixels=abs_pixels,
         priority=prio,
         is_ai=True,
-        mode=mode,
         num_squads=num_squads,
     )
     meta = f"{role} | {direction} | {place}/{tier_name}/{mode} | {len(abs_pixels)}px"
     return fac, meta, Artwork(artist, name, x0, y0, w, h)
 
 
-async def _scrape_one_ip(ip: str, host: str, port: int, token: str) -> int | None:
+class BotSockets:
+    """Count the worker's actual open sockets, including the board WebSocket."""
+    def __init__(self):
+        self.sockets = WeakSet()
+
+    def open(self, address):
+        sock = socket.socket(*address[:3])
+        self.sockets.add(sock)
+        return sock
+
+    def __len__(self):
+        return sum(sock.fileno() >= 0 for sock in self.sockets)
+
+
+async def scrape_connections(url: URL, token: str) -> int | None:
+    """Read every replica, excluding each metrics request from its own count."""
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+
+    async def count(ip):
+        async with client.get(url.with_host(ip).with_path("/metrics"), allow_redirects=False) as res:
+            res.raise_for_status()
+            match = re.search(r"^lanes_http_connections\s+(\d+)", await res.text(), re.MULTILINE)
+            if not match:
+                raise ValueError("missing connection gauge")
+            return max(0, int(match[1]) - 1)
+
     try:
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=3.0)
+        async with asyncio.timeout(5), aiohttp.ClientSession(headers=headers) as client:
+            addresses = await asyncio.get_running_loop().getaddrinfo(url.host, url.port, type=socket.SOCK_STREAM)
+            ips = {addr[4][0] for addr in addresses}
+            return sum(await asyncio.gather(*(count(ip) for ip in ips)))
+    except (OSError, aiohttp.ClientError, ValueError) as exc:
+        print(f"[monitor] metrics unavailable: {exc}")
+        return None
+
+
+def apply_event(board, versions, event):
+    # A POST response can arrive after another writer's newer WebSocket update.
+    eid, x, y, color = event
+    if not (all(type(v) is int for v in event) and 0 <= x < BOARD_W and
+            0 <= y < BOARD_H and 0 <= color < 32):
+        raise ValueError("invalid pixel event")
+    index = y * BOARD_W + x
+    if eid > versions[index]:
+        board[index] = color
+        versions[index] = eid
+
+
+async def mirror(client, board, versions, ready):
+    while True:
         try:
-            hdrs = ["GET /metrics HTTP/1.1", f"Host: {host}:{port}", "Connection: close"]
-            if token:
-                hdrs.append(f"Authorization: Bearer {token}")
-            writer.write(("\r\n".join(hdrs) + "\r\n\r\n").encode())
-            await writer.drain()
-            raw = await asyncio.wait_for(reader.read(65536), timeout=3.0)
-            text = raw.decode(errors="replace")
-            if not text.startswith("HTTP/1.1 200"):
-                return None
-            m = re.search(r"^lanes_http_connections\s+(\d+)", text, re.MULTILINE)
-            return int(m.group(1)) if m else None
+            async with client.get("/api/canvas") as res:
+                res.raise_for_status()
+                cursor = int(res.headers["x-pixelpage-cursor"])
+                data = await res.read()
+                if len(data) != BOARD_W * BOARD_H or max(data) >= 32 or cursor < 0:
+                    raise ValueError("invalid snapshot")
+                board[:] = data
+                versions[:] = [cursor] * len(data)
+            async with client.ws_connect(f"/ws/pixels?after={cursor}",
+                                         headers={"X-Forwarded-For": "10.254.0.1"}) as ws:
+                ready.set()
+                async for frame in ws:
+                    if frame.type != aiohttp.WSMsgType.TEXT:
+                        break
+                    batch = frame.json()
+                    if not isinstance(batch, list):  # resync from a fresh snapshot
+                        ready.clear()
+                        break
+                    for event in batch:
+                        apply_event(board, versions, event)
+        except (aiohttp.ClientError, OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"[mirror] reconnecting: {exc}")
         finally:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-    except Exception:
-        return None
-
-
-async def scrape_connections(host: str, port: int, token: str) -> tuple[int, int] | None:
-    """Scrape `/metrics` across every DNS-resolved replica IP and return `(total_conns, num_replicas)`."""
-    ips = await asyncio.to_thread(resolve_replica_ips, host, port)
-    results = await asyncio.gather(*[_scrape_one_ip(ip, host, port, token) for ip in ips])
-    vals = [v for v in results if v is not None]
-    if not vals:
-        return None
-    return sum(vals), len(vals)
+            ready.clear()
+        await asyncio.sleep(1)
 
 
 async def run():
@@ -1099,13 +723,13 @@ async def run():
     max_ai_per_hour = int(os.environ.get("MAX_AI_MURALS_PER_HOUR", "36"))
     max_ai_per_day = int(os.environ.get("MAX_AI_MURALS_PER_DAY", "180"))
     max_ai_active = int(os.environ.get("MAX_AI_MURALS_ACTIVE", "18"))
-    replicas = max(1, int(os.environ.get("PIXELPAGE_REPLICAS", "1")))
-
-    parsed = urlparse(target_url)
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-
-    pool = KeepAlivePool(host, port, pool_size)
+    url = URL(target_url)
+    if pool_size < 1:
+        raise ValueError("BOT_POOL_SIZE must be positive")
+    sockets = BotSockets()
+    ready = asyncio.Event()
+    pending = set()
+    versions = [0] * (BOARD_W * BOARD_H)
     board = bytearray(BOARD_W * BOARD_H)
     factions: list[Faction] = build_starter_factions()
 
@@ -1121,8 +745,6 @@ async def run():
         "active_bots": target_bots if always_on else 0,
         "real_humans": 0,
         "last_human_seen": 0.0,
-        "ws_open": 0,
-        "cursor": 0,
         "ok_200": 0,
         "err_429": 0,
         "err_503": 0,
@@ -1132,104 +754,17 @@ async def run():
     }
     ai_timestamps: list[float] = []
     history: list[Artwork] = []
-    # The most recent active overlay owns shared pixels until eviction.
-    owners: dict[tuple[int, int], Faction] = {}
+    # Later layers win, including the LANES banner over the starter ribbon.
+    def pixel_owners():
+        return {(x, y): f for f in factions for x, y, _ in f.pixels}
+
+    owners = pixel_owners()
 
     print(
         f"[rplace_bots] starting: target={target_url} bots={target_bots} pool={pool_size} "
         f"factions={len(factions)} openai={'ENABLED' if openai_key else 'disabled'} always_on={always_on}",
         flush=True,
     )
-
-    async def sync_board_snapshot():
-        try:
-            st, hdrs, body = await pool.request("GET", "/api/canvas", {"Origin": origin})
-            if st == 200 and len(body) == BOARD_W * BOARD_H:
-                board[:] = body
-                cur = hdrs.get("x-pixelpage-cursor", "0")
-                if cur.isdigit():
-                    state["cursor"] = int(cur)
-                return True
-        except Exception:
-            pass
-        return False
-
-    async def ws_mirror_loop():
-        """Keep the local 512x512 board mirror live while bots are awake."""
-        while not stop_ev.is_set():
-            if state["active_bots"] == 0:
-                try:
-                    await asyncio.wait_for(stop_ev.wait(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    pass
-                continue
-            await sync_board_snapshot()
-            reader = writer = None
-            try:
-                reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=5.0)
-                key = base64.b64encode(os.urandom(16)).decode()
-                req = (
-                    f"GET /ws/pixels?after={state['cursor']} HTTP/1.1\r\n"
-                    f"Host: {host}:{port}\r\n"
-                    f"Origin: {origin}\r\n"
-                    f"X-Forwarded-For: 10.254.0.1\r\n"
-                    f"Upgrade: websocket\r\n"
-                    f"Connection: Upgrade\r\n"
-                    f"Sec-WebSocket-Key: {key}\r\n"
-                    f"Sec-WebSocket-Version: 13\r\n\r\n"
-                ).encode()
-                writer.write(req)
-                await writer.drain()
-                head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
-                if not head.startswith(b"HTTP/1.1 101"):
-                    await asyncio.sleep(2.0)
-                    continue
-                state["ws_open"] = 1
-                while not stop_ev.is_set() and state["active_bots"] > 0:
-                    try:
-                        hdr = await asyncio.wait_for(reader.readexactly(2), timeout=1.0)
-                    except asyncio.TimeoutError:
-                        continue
-                    b0, b1 = hdr[0], hdr[1]
-                    opcode = b0 & 0x0F
-                    length = b1 & 0x7F
-                    if length == 126:
-                        length = struct.unpack("!H", await reader.readexactly(2))[0]
-                    elif length == 127:
-                        length = struct.unpack("!Q", await reader.readexactly(8))[0]
-                    payload = await reader.readexactly(length) if length else b""
-                    if opcode == 0x8:
-                        break
-                    elif opcode == 0x9:
-                        mask = os.urandom(4)
-                        masked = bytes(payload[i] ^ mask[i % 4] for i in range(len(payload)))
-                        writer.write(bytes([0x8A, 0x80 | len(payload)]) + mask + masked)
-                        await writer.drain()
-                    elif opcode == 0x1:
-                        try:
-                            msg = json.loads(payload.decode())
-                            if isinstance(msg, dict) and msg.get("resync"):
-                                await sync_board_snapshot()
-                            elif isinstance(msg, list):
-                                for item in msg:
-                                    if isinstance(item, list) and len(item) >= 4:
-                                        eid, x, y, c = item[0], item[1], item[2], item[3]
-                                        if eid > state["cursor"]:
-                                            state["cursor"] = eid
-                                        if 0 <= x < BOARD_W and 0 <= y < BOARD_H:
-                                            board[y * BOARD_W + x] = c & 31
-                        except Exception:
-                            pass
-            except Exception:
-                await asyncio.sleep(1.5)
-            finally:
-                state["ws_open"] = 0
-                if writer:
-                    writer.close()
-                    try:
-                        await writer.wait_closed()
-                    except Exception:
-                        pass
 
     async def ai_director_loop():
         """When OPENAI_API_KEY is set and humans are watching, invent and drop fresh pixel-art murals."""
@@ -1239,23 +774,15 @@ async def run():
         # Short initial delay so starter factions warm up first
         await asyncio.sleep(5.0)
         while not stop_ev.is_set():
-            if state["active_bots"] == 0:
-                try:
-                    await asyncio.wait_for(stop_ev.wait(), timeout=3.0)
-                except asyncio.TimeoutError:
-                    pass
-                continue
-            now = time.time()
+            await ready.wait()
+            now = time.monotonic()
             # Prune timestamps older than 24h
             ai_timestamps[:] = [t for t in ai_timestamps if now - t < 86400]
             last_hour = sum(1 for t in ai_timestamps if now - t < 3600)
             if last_hour < max_ai_per_hour and len(ai_timestamps) < max_ai_per_day:
                 try:
-                    # Ensure our local board mirror is synced before screenshotting for vision
-                    if state["cursor"] == 0:
-                        await sync_board_snapshot()
                     occupied = {(x, y) for f in factions for x, y, _ in f.pixels}
-                    ai_timestamps.append(time.time())
+                    ai_timestamps.append(now)
                     mural, meta, work = await asyncio.to_thread(
                         generate_ai_mural_sync, openai_key, history.copy(), occupied,
                         bytes(board), openai_text_model, openai_image_model,
@@ -1268,7 +795,7 @@ async def run():
                     ai_list = [f for f in factions if f.is_ai]
                     if len(ai_list) > max_ai_active:
                         factions.remove(ai_list[0])
-                    owners = {(x, y): f for f in factions if f.is_ai for x, y, _ in f.pixels}
+                    owners = pixel_owners()
                     print(
                         f"[ai_director] spawned {mural.name} ({mural.w}x{mural.h} at {mural.x0},{mural.y0}) "
                         f"[{meta}] total_ai={state['ai_generated']}",
@@ -1283,45 +810,7 @@ async def run():
                 interval = 15.0
             else:
                 interval = max(30.0, 3600.0 / max(1, max_ai_per_hour))
-            try:
-                await asyncio.wait_for(stop_ev.wait(), timeout=interval)
-            except asyncio.TimeoutError:
-                pass
-
-    async def monitor_loop():
-        last_log = 0.0
-        while not stop_ev.is_set():
-            if always_on:
-                state["active_bots"] = target_bots
-            else:
-                scraped = await scrape_connections(host, port, metrics_token)
-                if scraped is not None:
-                    total_conns, n_rep = scraped
-                    own = pool.open_connections + state["ws_open"] + n_rep
-                    humans = max(0, total_conns - own)
-                    state["real_humans"] = humans
-                    now = time.monotonic()
-                    if humans > 0:
-                        state["last_human_seen"] = now
-                        state["active_bots"] = max(0, target_bots - humans)
-                    elif now - state["last_human_seen"] > idle_grace_s:
-                        if state["active_bots"] > 0:
-                            state["active_bots"] = 0
-                            await pool.close_all()
-            now = time.monotonic()
-            if now - last_log >= 15.0:
-                last_log = now
-                print(
-                    f"[rplace_bots] humans={state['real_humans']} active_bots={state['active_bots']} "
-                    f"factions={len(factions)} ai={state['ai_generated']} (err={state['ai_errors']}) "
-                    f"pool={pool.open_connections} ws={state['ws_open']} "
-                    f"200={state['ok_200']} 429={state['err_429']} 503={state['err_503']} err={state['err_other']}",
-                    flush=True,
-                )
-            try:
-                await asyncio.wait_for(stop_ev.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
-                pass
+            await asyncio.sleep(interval)
 
     def _probe_faction_sector(fac: Faction, squad_id: int, rng: random.Random) -> tuple[int, int, int] | None:
         if not fac.pixels:
@@ -1342,19 +831,18 @@ async def run():
                 continue
             for _ in range(10):
                 x, y, c = pxs[rng.randrange(n)]
-                if board[y * BOARD_W + x] != c and owners.get((x, y), fac) is fac:
+                if (board[y * BOARD_W + x] != c and (x, y) not in pending
+                        and owners[(x, y)] is fac):
                     return (x, y, c)
         return None
 
-    def pick_assignment(rng: random.Random) -> tuple[Faction | None, int]:
-        if not factions:
-            return None, 0
+    def pick_assignment(rng: random.Random) -> tuple[Faction, int]:
         weights = [f.priority for f in factions]
         fac = rng.choices(factions, weights=weights, k=1)[0]
         squad_id = rng.randrange(max(1, fac.num_squads))
         return fac, squad_id
 
-    async def bot_worker(bot_id: int):
+    async def bot_worker(bot_id: int, client):
         rng = random.Random(bot_id * 7919 + 31)
         ip = f"10.255.{(bot_id // 250) % 250}.{(bot_id % 250) + 1}"
         headers = {
@@ -1368,77 +856,109 @@ async def run():
         last_seen_ai = 0
         await asyncio.sleep(rng.uniform(0.0, cooldown_s))
         while not stop_ev.is_set():
+            await ready.wait()
             if bot_id >= state["active_bots"]:
-                try:
-                    await asyncio.wait_for(stop_ev.wait(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    pass
+                await asyncio.sleep(1)
                 continue
-            # 100% of bots build and defend the 3 core pieces (LEAN 4, LANES, rainbow) + pure AI art.
-            target: tuple[int, int, int] | None = None
+            # Re-roll assignment if a fresh AI mural dropped (35% recruitment wave) or turns expired
+            if state["ai_generated"] != last_seen_ai:
+                last_seen_ai = state["ai_generated"]
+                if rng.random() < 0.35:
+                    assigned_fac = None
+            if assigned_fac is None or turns_left <= 0 or assigned_fac not in factions:
+                assigned_fac, assigned_squad = pick_assignment(rng)
+                turns_left = rng.randint(6, 16)
+            turns_left -= 1
+            target = _probe_faction_sector(assigned_fac, assigned_squad, rng)
+            for _ in range(3):
+                if target is not None:
+                    break
+                alt_fac, alt_sq = pick_assignment(rng)
+                target = _probe_faction_sector(alt_fac, alt_sq, rng)
+                if target is not None:
+                    assigned_fac, assigned_squad = alt_fac, alt_sq
+                    turns_left = rng.randint(6, 14)
             if target is None:
-                # Re-roll assignment if a fresh AI mural dropped (35% recruitment wave) or turns expired
-                if state["ai_generated"] != last_seen_ai:
-                    last_seen_ai = state["ai_generated"]
-                    if rng.random() < 0.35:
-                        assigned_fac = None
-                if assigned_fac is None or turns_left <= 0 or assigned_fac not in factions:
-                    assigned_fac, assigned_squad = pick_assignment(rng)
-                    turns_left = rng.randint(6, 16)
-                if assigned_fac is not None:
-                    target = _probe_faction_sector(assigned_fac, assigned_squad, rng)
-                    turns_left -= 1
-                # If our assigned mural is currently intact, try up to 3 other factions before idling
-                if target is None:
-                    for _ in range(3):
-                        alt_fac, alt_sq = pick_assignment(rng)
-                        if alt_fac is not None:
-                            target = _probe_faction_sector(alt_fac, alt_sq, rng)
-                            if target is not None:
-                                assigned_fac, assigned_squad = alt_fac, alt_sq
-                                turns_left = rng.randint(6, 14)
-                                break
-            if target is None:
-                # Everything checked is currently intact — patrol again shortly
-                try:
-                    await asyncio.wait_for(stop_ev.wait(), timeout=rng.uniform(1.5, 3.5))
-                except asyncio.TimeoutError:
-                    pass
+                await asyncio.sleep(rng.uniform(1.5, 3.5))
                 continue
             x, y, color = target
-            body = json.dumps({"x": x, "y": y, "color": color}).encode()
+            pending.add((x, y))
+            wait_s = rng.uniform(2, 5)
             try:
-                st, _, _ = await pool.request("POST", "/api/pixels", headers, body)
-                if st == 200:
-                    state["ok_200"] += 1
-                    board[y * BOARD_W + x] = color & 31
-                    wait_s = rng.uniform(cooldown_s, cooldown_s + 1.4)
-                elif st == 429:
-                    state["err_429"] += 1
-                    wait_s = rng.uniform(cooldown_s + 0.5, cooldown_s + 2.0)
-                elif st == 503:
-                    state["err_503"] += 1
-                    wait_s = rng.uniform(1.5, 3.5)
-                else:
-                    state["err_other"] += 1
-                    wait_s = rng.uniform(2.0, 5.0)
-            except Exception:
+                async with client.post("/api/pixels", headers=headers, allow_redirects=False,
+                                       json={"x": x, "y": y, "color": color}) as response:
+                    status = response.status
+                    if status == 200:
+                        event = await response.json()
+                        apply_event(board, versions, (event["event_id"], x, y, color))
+                        wait_s = rng.uniform(cooldown_s, cooldown_s + 1.4)
+                        state["ok_200"] += 1
+                    elif status == 429:
+                        state["err_429"] += 1
+                        wait_s = rng.uniform(cooldown_s + 0.5, cooldown_s + 2)
+                    elif status == 503:
+                        state["err_503"] += 1
+                        wait_s = rng.uniform(1.5, 3.5)
+                    else:
+                        state["err_other"] += 1
+            except (aiohttp.ClientError, OSError, ValueError, KeyError, TypeError):
                 state["err_other"] += 1
-                wait_s = rng.uniform(2.0, 5.0)
-            try:
-                await asyncio.wait_for(stop_ev.wait(), timeout=wait_s)
-            except asyncio.TimeoutError:
-                pass
+            finally:
+                pending.discard((x, y))
+            await asyncio.sleep(wait_s)
 
-    tasks = [
-        asyncio.create_task(monitor_loop()),
-        asyncio.create_task(ws_mirror_loop()),
-        asyncio.create_task(ai_director_loop()),
-    ]
-    tasks.extend(asyncio.create_task(bot_worker(i)) for i in range(target_bots))
-    await stop_ev.wait()
-    await asyncio.gather(*tasks, return_exceptions=True)
-    await pool.close_all()
+    async def paint():
+        # One extra slot for the mirror. Closing the session also retires queued requests.
+        connector = aiohttp.TCPConnector(limit=pool_size + 1, socket_factory=sockets.open)
+        timeout = aiohttp.ClientTimeout(total=30, sock_connect=5, sock_read=5)
+        async with aiohttp.ClientSession(base_url=url, connector=connector, timeout=timeout,
+                                         headers={"Origin": origin}) as client:
+            async with asyncio.TaskGroup() as workers:
+                workers.create_task(mirror(client, board, versions, ready))
+                for i in range(target_bots):
+                    workers.create_task(bot_worker(i, client))
+
+    painting = None
+
+    async def monitor_loop(group):
+        nonlocal painting
+        last_log = 0.0
+        while True:
+            if not always_on:
+                count = await scrape_connections(url, metrics_token)
+                humans = max(0, count - len(sockets)) if count is not None else 0
+                state["real_humans"] = humans
+                if humans:
+                    state["last_human_seen"] = time.monotonic()
+                    state["active_bots"] = max(0, target_bots - humans)
+                elif time.monotonic() - state["last_human_seen"] > idle_grace_s:
+                    state["active_bots"] = 0
+            if state["active_bots"] and painting is None:
+                painting = group.create_task(paint())
+            elif not state["active_bots"] and painting is not None:
+                painting.cancel()
+                await asyncio.gather(painting, return_exceptions=True)
+                painting = None
+            now = time.monotonic()
+            if now - last_log >= 15:
+                last_log = now
+                print(
+                    f"[rplace_bots] humans={state['real_humans']} active_bots={state['active_bots']} "
+                    f"factions={len(factions)} ai={state['ai_generated']} (err={state['ai_errors']}) "
+                    f"sockets={len(sockets)} live={ready.is_set()} pending={len(pending)} "
+                    f"200={state['ok_200']} 429={state['err_429']} 503={state['err_503']} err={state['err_other']}",
+                    flush=True,
+                )
+            await asyncio.sleep(2)
+
+    async with asyncio.TaskGroup() as group:
+        director = group.create_task(ai_director_loop())
+        monitor = group.create_task(monitor_loop(group))
+        await stop_ev.wait()
+        director.cancel()
+        monitor.cancel()
+        if painting:
+            painting.cancel()
 
 
 if __name__ == "__main__":

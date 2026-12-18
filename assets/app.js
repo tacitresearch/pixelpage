@@ -41,17 +41,18 @@
   let selectedColor = 4; // black
   let hoverX = -1;
   let hoverY = -1;
-  let cursor = 0;
+  // Event IDs order updates to one pixel. Other pixels may arrive out of order.
+  const versions = new Float64Array(BOARD_W * BOARD_H);
+  let placing = false;
   let nextAllowedAt = 0;
   let dirty = true;
 
-  // Pointer/pan state
-  let isDragging = false;
-  let dragMoved = false;
-  let dragStartX = 0;
-  let dragStartY = 0;
-  let dragCamX = 0;
-  let dragCamY = 0;
+  let drag = null;
+  let framePending = false;
+  function redraw() {
+    if (!framePending) requestAnimationFrame(render);
+    framePending = true;
+  }
 
   let toastTimer = null;
   function showToast(msg) {
@@ -61,30 +62,17 @@
     toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2600);
   }
 
-  function setPixelLocal(x, y, colorIdx) {
-    if (x < 0 || x >= BOARD_W || y < 0 || y >= BOARD_H) return;
-    const p = y * BOARD_W + x;
-    const rgba = PALETTE_RGBA[colorIdx & 31] || PALETTE_RGBA[0];
-    const i = p * 4;
-    imgData.data[i] = rgba[0];
-    imgData.data[i + 1] = rgba[1];
-    imgData.data[i + 2] = rgba[2];
-    imgData.data[i + 3] = 255;
-    dirty = true;
-  }
-
-  function applyFullBoard(bytes) {
-    const data = imgData.data;
-    const len = Math.min(bytes.length, BOARD_W * BOARD_H);
-    for (let p = 0; p < len; p++) {
-      const rgba = PALETTE_RGBA[bytes[p] & 31] || PALETTE_RGBA[0];
-      const i = p * 4;
-      data[i] = rgba[0];
-      data[i + 1] = rgba[1];
-      data[i + 2] = rgba[2];
-      data[i + 3] = 255;
+  function applyPixel(id, x, y, color) {
+    if (!Number.isSafeInteger(id) || id <= 0 || !Number.isInteger(x) || !Number.isInteger(y) ||
+        x < 0 || x >= BOARD_W || y < 0 || y >= BOARD_H || !Number.isInteger(color) || !PALETTE_RGBA[color]) {
+      throw new Error("Invalid pixel");
     }
+    const index = y * BOARD_W + x;
+    if (id <= versions[index]) return;
+    versions[index] = id;
+    imgData.data.set(PALETTE_RGBA[color], index * 4);
     dirty = true;
+    redraw();
   }
 
   function mod(n, m) {
@@ -96,12 +84,11 @@
   }
 
   function wrapCamera() {
+    redraw();
     const bw = BOARD_W * scale;
     const bh = BOARD_H * scale;
-    camX = mod(camX, bw);
-    if (camX > 0) camX -= bw;
-    camY = mod(camY, bh);
-    if (camY > 0) camY -= bh;
+    camX = -mod(-camX, bw);
+    camY = -mod(-camY, bh);
   }
 
   function resetCamera() {
@@ -125,15 +112,7 @@
     canvas.width = Math.floor(w * dpr);
     canvas.height = Math.floor(h * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const minS = getMinScale();
-    if (scale < minS) {
-      const ratio = minS / scale;
-      camX = w / 2 - (w / 2 - camX) * ratio;
-      camY = h / 2 - (h / 2 - camY) * ratio;
-      scale = minS;
-      updateZoomHud();
-    }
-    wrapCamera();
+    zoomAt(1, w / 2, h / 2);
   }
 
   function screenToBoard(sx, sy) {
@@ -156,6 +135,7 @@
   }
 
   function render() {
+    framePending = false;
     if (dirty) {
       offCtx.putImageData(imgData, 0, 0);
       dirty = false;
@@ -200,7 +180,7 @@
     }
 
     // Hover reticle (drawn across wrap boundary if visible)
-    if (hoverX >= 0 && hoverX < BOARD_W && hoverY >= 0 && hoverY < BOARD_H) {
+    if (hoverX >= 0) {
       for (let ty = camY; ty < h; ty += bh) {
         const ry = ty + hoverY * scale;
         if (ry + scale < 0 || ry > h) continue;
@@ -216,13 +196,12 @@
         }
       }
     }
-
-    requestAnimationFrame(render);
   }
 
   // Build 32-color palette UI
   function selectColor(idx) {
-    selectedColor = ((idx % PALETTE.length) + PALETTE.length) % PALETTE.length;
+    selectedColor = mod(idx, PALETTE.length);
+    redraw();
     paletteEl.querySelectorAll(".swatch").forEach((el, i) => {
       el.classList.toggle("selected", i === selectedColor);
     });
@@ -240,7 +219,9 @@
   });
 
   // Cooldown timer tick
+  let cooldownTimer;
   function tickCooldown() {
+    clearTimeout(cooldownTimer);
     const rem = nextAllowedAt - Date.now();
     if (rem <= 0) {
       cooldownEl.textContent = "Ready";
@@ -248,24 +229,28 @@
     } else {
       cooldownEl.textContent = `Wait ${(rem / 1000).toFixed(1)}s`;
       cooldownEl.className = "mono cooldown waiting";
+      cooldownTimer = setTimeout(tickCooldown, Math.min(rem, 100));
     }
   }
-  setInterval(tickCooldown, 100);
+
 
   async function placePixel(x, y, color) {
+    if (placing) return;
     if (Date.now() < nextAllowedAt) {
       showToast(`Cooldown active (${((nextAllowedAt - Date.now()) / 1000).toFixed(1)}s left)`);
       return;
     }
+    placing = true;
     try {
       const res = await fetch("/api/pixels", {
+        signal: AbortSignal.timeout(15000),
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ x, y, color })
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        setPixelLocal(x, y, color, typeof data.event_id === "number" ? data.event_id : 0);
+        applyPixel(data.event_id, x, y, color);
         if (typeof data.cooldown_ms === "number" && data.cooldown_ms > 0) {
           // Small +250ms margin avoids racing server clock/RTT right as "Ready" appears
           nextAllowedAt = Date.now() + data.cooldown_ms + 250;
@@ -285,159 +270,144 @@
       }
     } catch (_) {
       showToast("Network error placing pixel");
+    } finally {
+      placing = false;
     }
   }
 
   async function loadCanvasSnapshot() {
-    const res = await fetch("/api/canvas");
-    if (!res.ok) throw new Error(`Canvas fetch failed: ${res.status}`);
-    const curHdr = res.headers.get("x-pixelpage-cursor");
-    if (curHdr !== null) {
-      const parsed = parseInt(curHdr, 10);
-      if (!Number.isNaN(parsed)) cursor = parsed;
+    const res = await fetch("/api/canvas", { cache: "no-store", signal: AbortSignal.timeout(10000) });
+    if (!res.ok) throw new Error("Canvas unavailable");
+    const header = res.headers.get("x-pixelpage-cursor");
+    const cursor = Number(header);
+    const pixels = new Uint8Array(await res.arrayBuffer());
+    if (!header || !Number.isSafeInteger(cursor) || cursor < 0 ||
+        pixels.length !== versions.length || pixels.some(c => c >= PALETTE.length)) {
+      throw new Error("Invalid snapshot");
     }
-    const buf = new Uint8Array(await res.arrayBuffer());
-    applyFullBoard(buf, cursor);
+    // A snapshot is authoritative even after retention resets the cursor to zero.
+    // Placements committed after it are replayed by the new stream.
+    versions.fill(cursor);
+    for (let i = 0; i < pixels.length; i++) {
+      imgData.data.set(PALETTE_RGBA[pixels[i]], i * 4);
+    }
+    dirty = true;
+    redraw();
+    return cursor;
   }
 
   async function loadCooldown() {
     try {
-      const res = await fetch("/api/cooldown");
+      const res = await fetch("/api/cooldown", { signal: AbortSignal.timeout(5000) });
       if (!res.ok) return;
       const data = await res.json();
       if (typeof data.remaining_ms === "number" && data.remaining_ms > 0) {
-        nextAllowedAt = Date.now() + data.remaining_ms + 250;
+        nextAllowedAt = Math.max(nextAllowedAt, Date.now() + data.remaining_ms + 250);
         tickCooldown();
       }
     } catch (_) {}
   }
-
-  // WebSocket live delta stream
-  let ws = null;
-  let wsBackoff = 500;
-  let wsLive = false;
-  let activeUsers = null;
 
   function setStatus(state, label) {
     statusDot.className = "status-dot" + (state ? " " + state : "");
     statusText.textContent = label;
   }
 
-  function renderActiveStatus() {
-    if (!wsLive) return;
-    const count = activeUsers === null ? 1 : Math.max(1, activeUsers);
-    setStatus("live", `${count.toLocaleString()} active`);
+  let backoff = 500;
+  function retry() {
+    setStatus("error", "Reconnecting...");
+    setTimeout(connect, backoff);
+    backoff = Math.min(10000, backoff * 2);
   }
 
-  async function refreshStats() {
-    try {
-      const res = await fetch("/api/stats", { cache: "no-store" });
-      if (!res.ok) return;
-      const data = await res.json();
-      if (typeof data.active_users === "number") {
-        activeUsers = data.active_users;
-        renderActiveStatus();
-      }
-    } catch (_) {}
-  }
-
-  function connectWs() {
-    if (ws) {
-      ws.onclose = null;
-      try { ws.close(); } catch (_) {}
-    }
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const url = `${proto}//${location.host}/ws/pixels?after=${cursor}`;
-    wsLive = false;
+  // One snapshot and one stream at a time, including after a server resync.
+  async function connect() {
     setStatus("", "Connecting...");
-    ws = new WebSocket(url);
-
-    ws.onopen = () => {
-      wsBackoff = 500;
-      wsLive = true;
-      renderActiveStatus();
-      refreshStats();
-    };
-
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg && msg.resync) {
-          loadCanvasSnapshot().catch(() => {});
-          return;
-        }
-        if (Array.isArray(msg)) {
-          for (const item of msg) {
-            if (Array.isArray(item) && item.length >= 4) {
-              const [id, x, y, color] = item;
-              if (id > cursor) cursor = id;
-              setPixelLocal(x, y, color, id);
+    try {
+      const cursor = await loadCanvasSnapshot();
+      const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+      const socket = new WebSocket(`${protocol}//${location.host}/ws/pixels?after=${cursor}`);
+      let timer = setTimeout(() => socket.close(), 10000);
+      async function stats() {
+        try {
+          const res = await fetch("/api/stats", { cache: "no-store", signal: AbortSignal.timeout(4000) });
+          if (res.ok) {
+            const { active_users } = await res.json();
+            if (socket.readyState === WebSocket.OPEN && Number.isInteger(active_users)) {
+              setStatus("live", `${Math.max(1, active_users).toLocaleString()} active`);
             }
           }
-        }
-      } catch (_) {}
-    };
-
-    ws.onclose = () => {
-      wsLive = false;
-      setStatus("error", "Reconnecting...");
-      const delay = wsBackoff;
-      wsBackoff = Math.min(10000, Math.round(wsBackoff * 1.7));
-      setTimeout(() => {
-        loadCanvasSnapshot().catch(() => {}).finally(connectWs);
-      }, delay);
-    };
-
-    ws.onerror = () => {
-      try { ws.close(); } catch (_) {}
-    };
+        } catch { /* Stats are optional while the stream is live. */ }
+        if (socket.readyState === WebSocket.OPEN) timer = setTimeout(stats, 4000);
+      }
+      socket.onopen = () => {
+        clearTimeout(timer);
+        backoff = 500;
+        setStatus("live", "Live");
+        stats();
+      };
+      socket.onmessage = (event) => {
+        try {
+          const batch = JSON.parse(event.data);
+          if (Array.isArray(batch)) {
+            for (const [id, x, y, color] of batch) applyPixel(id, x, y, color);
+            return;
+          }
+        } catch { /* Recover a malformed batch like a resync request. */ }
+        socket.onmessage = null;
+        socket.close();
+      };
+      socket.onclose = () => {
+        clearTimeout(timer);
+        retry();
+      };
+    } catch {
+      retry();
+    }
   }
 
   // Pointer & wheel interactions
   canvas.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0) return;
-    isDragging = true;
-    dragMoved = false;
-    dragStartX = e.clientX;
-    dragStartY = e.clientY;
-    dragCamX = camX;
-    dragCamY = camY;
+    if (e.button !== 0 || drag || !e.isPrimary) return;
+    drag = { id: e.pointerId, x: e.clientX, y: e.clientY, camX, camY, moved: false };
     canvas.setPointerCapture(e.pointerId);
   });
 
   canvas.addEventListener("pointermove", (e) => {
-    const pos = screenToBoard(e.clientX, e.clientY);
-    hoverX = pos.x;
-    hoverY = pos.y;
-    if (hoverX >= 0 && hoverX < BOARD_W && hoverY >= 0 && hoverY < BOARD_H) {
-      coordsEl.textContent = `(${hoverX}, ${hoverY})`;
-    } else {
-      coordsEl.textContent = "(-, -)";
-    }
-
-    if (isDragging) {
-      const dx = e.clientX - dragStartX;
-      const dy = e.clientY - dragStartY;
-      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
-        dragMoved = true;
+    if (!e.isPrimary) return;
+    if (drag && drag.id === e.pointerId) {
+      const dx = e.clientX - drag.x;
+      const dy = e.clientY - drag.y;
+      if (drag.moved || Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+        drag.moved = true;
         canvas.classList.add("panning");
-      }
-      if (dragMoved) {
-        camX = dragCamX + dx;
-        camY = dragCamY + dy;
+        camX = drag.camX + dx;
+        camY = drag.camY + dy;
         wrapCamera();
       }
     }
+    ({ x: hoverX, y: hoverY } = screenToBoard(e.clientX, e.clientY));
+    coordsEl.textContent = `(${hoverX}, ${hoverY})`;
+    redraw();
   });
 
-  canvas.addEventListener("pointerup", (e) => {
-    if (!isDragging) return;
-    isDragging = false;
+  function finishDrag(e) {
+    if (drag?.id !== e.pointerId) return;
+    const click = !drag.moved && e.type === "pointerup";
+    drag = null;
     canvas.classList.remove("panning");
-    if (!dragMoved) {
-      const pos = screenToBoard(e.clientX, e.clientY);
-      placePixel(pos.x, pos.y, selectedColor);
+    if (click) {
+      const { x, y } = screenToBoard(e.clientX, e.clientY);
+      placePixel(x, y, selectedColor);
     }
+  }
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    canvas.addEventListener(type, finishDrag);
+  }
+  canvas.addEventListener("pointerleave", () => {
+    hoverX = hoverY = -1;
+    coordsEl.textContent = "(-, -)";
+    redraw();
   });
 
   canvas.addEventListener("wheel", (e) => {
@@ -467,17 +437,6 @@
   // Boot
   resetCamera();
   resize();
-  requestAnimationFrame(render);
-
-  loadCanvasSnapshot()
-    .then(() => {
-      loadCooldown();
-      refreshStats();
-      setInterval(refreshStats, 4000);
-      connectWs();
-    })
-    .catch(() => {
-      setStatus("error", "Offline");
-      showToast("Failed to load canvas");
-    });
+  loadCooldown();
+  connect();
 })();
