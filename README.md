@@ -6,7 +6,8 @@ A collaborative **512×512** real-time pixel canvas built on [Lean on Lanes](htt
 
 - The board has 262,144 independently keyed pixels. Blank locations need no row. Each update replaces one pixel and records the event and actor cooldown in a single serializable transaction. Concurrent writers can still have serialization conflicts.
 - Each process shares the public board and stats reads for up to one second. A cold read reconstructs the 256 KiB board in keyset pages in one transaction. A large board takes more time to rebuild than the previous chunk layout.
-- **Snapshot + WebSocket deltas:** `GET /api/canvas` serves the 256 KiB binary snapshot with an `X-PixelPage-Cursor` header; `GET /ws/pixels?after=<id>` streams push-only batched pixel deltas backed by `pixel_events` (`live table`) and PostgreSQL `lanes_announced`.
+- **Board synchronization** opens `/ws/pixels?stream=1` before fetching `/api/canvas` with `Cache-Control: no-cache`. The browser overlays buffered updates on the 256 KiB snapshot. Ordered frames contain batches of `[x,y,color]` read from the current pixel rows. A resync restarts the handshake. Placement acknowledgments only update cooldowns.
+- The legacy `?after=<id>` stream and `X-PixelPage-Cursor` remain available for diagnostics. IDs identify events but can commit out of order. Do not use them as a reliable resume position.
 - **Zero accounts, multi-layer rate limiting:**
   1. Per-core in-memory IP token bucket (`Lanes.RateLimit.Table`) before touching PostgreSQL.
   2. Atomic, kernel-proved per-IP cooldown (`5s` default, IPv4 exact / IPv6 `/64`) enforced inside the `placePixel` `SERIALIZABLE` transaction.
@@ -32,6 +33,12 @@ lake build --wfail && lake exe lanes lint && lake exe lanesReach --app .
 
 # Run locally in memory on http://127.0.0.1:8080
 LANES_ORIGIN=http://127.0.0.1:8080 lake exe pixelpage --memory 8080
+```
+
+To exercise reconnects, lower-ID overwrites and byte-for-byte convergence with three real clients, install aiohttp and PostgreSQL tools and run the following after building.
+
+```sh
+.lake/packages/lanes/scripts/with-postgres python3 scripts/convergence.py
 ```
 
 ## Deploying to Railway

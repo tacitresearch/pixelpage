@@ -669,31 +669,27 @@ async def scrape_connections(url: URL, token: str) -> int | None:
         return None
 
 
-def apply_event(board, versions, event):
-    # A POST response can arrive after another writer's newer WebSocket update.
-    eid, x, y, color = event
+def apply_event(board, event):
+    x, y, color = event
     if not (all(type(v) is int for v in event) and 0 <= x < BOARD_W and
             0 <= y < BOARD_H and 0 <= color < 32):
         raise ValueError("invalid pixel event")
-    index = y * BOARD_W + x
-    if eid > versions[index]:
-        board[index] = color
-        versions[index] = eid
+    board[y * BOARD_W + x] = color
 
 
-async def mirror(client, board, versions, ready):
+async def mirror(client, board, ready):
+    headers = {"X-Forwarded-For": "10.254.0.1"}
     while True:
         try:
-            async with client.get("/api/canvas") as res:
-                res.raise_for_status()
-                cursor = int(res.headers["x-pixelpage-cursor"])
-                data = await res.read()
-                if len(data) != BOARD_W * BOARD_H or max(data) >= 32 or cursor < 0:
-                    raise ValueError("invalid snapshot")
-                board[:] = data
-                versions[:] = [cursor] * len(data)
-            async with client.ws_connect(f"/ws/pixels?after={cursor}",
-                                         headers={"X-Forwarded-For": "10.254.0.1"}) as ws:
+            # aiohttp queues frames during the snapshot read. Only this ordered
+            # stream paints the board, so a late POST cannot undo another write.
+            async with client.ws_connect("/ws/pixels?stream=1", headers=headers) as ws:
+                async with client.get("/api/canvas", headers={**headers, "Cache-Control": "no-cache"}) as res:
+                    res.raise_for_status()
+                    data = await res.read()
+                    if len(data) != BOARD_W * BOARD_H or max(data) >= 32:
+                        raise ValueError("invalid snapshot")
+                    board[:] = data
                 ready.set()
                 async for frame in ws:
                     if frame.type != aiohttp.WSMsgType.TEXT:
@@ -703,7 +699,7 @@ async def mirror(client, board, versions, ready):
                         ready.clear()
                         break
                     for event in batch:
-                        apply_event(board, versions, event)
+                        apply_event(board, event)
         except (aiohttp.ClientError, OSError, ValueError, KeyError, TypeError) as exc:
             print(f"[mirror] reconnecting: {exc}")
         finally:
@@ -732,7 +728,6 @@ async def run():
         raise ValueError("Negative population, ramp or cooldown")
     sockets = BotSockets()
     ready = asyncio.Event()
-    versions = [0] * (BOARD_W * BOARD_H)
     board = bytearray(BOARD_W * BOARD_H)
     starters = build_starter_factions()
     murals: list[Faction] = []
@@ -809,12 +804,7 @@ async def run():
                 return person.choose(time.monotonic(), gallery.matches)
             return None
 
-        def finish(pixel, eid):
-            if type(eid) is int:
-                apply_event(board, versions, (eid, *pixel))
-                person.inspect(time.monotonic(), gallery.matches)
-
-        await participant(client, index, 0, cooldown_s, choose, finish, results, admissions)
+        await participant(client, index, 0, cooldown_s, choose, results, admissions)
 
     async def paint():
         # The participant population bounds requests: each has one stream and
@@ -824,7 +814,7 @@ async def run():
         async with aiohttp.ClientSession(base_url=url, connector=connector, timeout=timeout,
                                          headers={"Origin": origin}) as client:
             async with asyncio.TaskGroup() as workers:
-                workers.create_task(mirror(client, board, versions, ready))
+                workers.create_task(mirror(client, board, ready))
                 await ready.wait()
                 admissions = Admissions(ramp / target_bots)
                 for index, person in enumerate(people):

@@ -125,7 +125,7 @@ unavailability dominated. Holding idle connections was cheap here. To attribute
 the change in conflicts, measure event-loop delay, checkout time and database
 round trips separately under fixed fan-out and reconnect rates.
 
-### Release blocker for reconnect correctness
+### Historical reconnect failure on the legacy cursor endpoint
 
 On a fresh database with ten server loops, issue sequential writes of color 1
 at (5,6) through 22 separate HTTP sessions with distinct actors. Snapshot with
@@ -133,7 +133,7 @@ Cache-Control no-cache. Reuse the first session with a new actor to change it
 to color 2. Wait two seconds and reconnect using the earlier cursor. In the
 observed run the first cursor was 21,505 and the later commit had ID 2.
 A fresh snapshot contained color 2 with the same cursor. The reconnect had
-no replay during 1.5 seconds of observation. The browser also ignores updates
+no replay during 1.5 seconds of observation. The old browser also ignored updates
 with IDs below its snapshot cursor. Exact IDs depend on connection scheduling.
 
 Before relying on incremental replay, test a resume token that orders committed
@@ -168,3 +168,31 @@ users or independent failures. A single shared loss can affect many clients.
 The next measurement should distinguish shared topic loss, query failures,
 queue overflow and per-client catch-up exhaustion before changing limits.
 Preserve fail-closed resync until replay continuity is established.
+
+## Launch build on 84da195e
+
+The browser and bots now subscribe before fetching an uncached snapshot. The
+stream reads current pixel colors by key. It never filters updates by event
+ID. The legacy cursor remains unsuitable for reliable resume. In a separate
+PostgreSQL check, scripts/convergence.py compared all 262,144 bytes across
+three observers after an overwrite with a lower event ID and a reconnect.
+
+These runs used a 64-connection database pool, dispersed participant identities,
+and the 50 ms default poll interval. Each simulated participant consumes the
+stream and counts triples without decoding or rendering the board. The bot
+worker separately maintains a decoded shared canvas. These are local load
+tests. They exclude model calls, public network latency and browser rendering.
+
+| People | Driver processes | Ramp + measurement | Minimum connected | End connected | Writers | Placements/s | p95 | Placement 503s |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| 4,000 | 5 | 36 + 30 s | 4,000 | 4,000 | 4,000 | 719.29 | 6 ms | 0 |
+| 10,000 | 8 | 90 + 20 s | 102 | 1,134 | 9,646 | 903.93 | 273 ms | 210 |
+
+The 4,000 run recorded 36,688 successes including ramp, no errors and no
+outstanding placements at cutoff. A trial with 125 ms polling and larger
+batches delivered the same throughput at 4,000. We kept the shorter interval.
+
+The 10,000 run allowed 32,768 connections and failed. It recorded 19,909
+stream closures and 27 missed database samples. The driver, application and
+database shared one host. Repeat with separate hosts to isolate saturation
+before drawing conclusions about server capacity.

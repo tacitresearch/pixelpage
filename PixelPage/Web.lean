@@ -135,6 +135,20 @@ def encodeEventBatch (events : List PixelEvent) : WebSocket.Message :=
   let items := events.map fun e => s!"[{e.id},{e.x},{e.y},{e.color}]"
   .text ("[" ++ ",".intercalate items ++ "]")
 
+/-- Subscribe before loading a fresh canvas. Event IDs are unique but not commit ordered.
+Use announcement keys to read the current color even if an older event arrives late. -/
+def boardStream (req : Request) : Bool :=
+  req.query.contains ("stream", "1")
+
+def boardChanges (cs : List Db.Change) : QueryM PixelPageDb Empty (Option (List WebSocket.Message)) := do
+  let some keys := PixelPageDb.pixelsRef.keysFromChanges cs | return none
+  let ids := dedupIds keys
+  if ids.isEmpty then return some []
+  let rows ← PixelPageDb.pixelsRef.getManyChunked ids
+  if rows.length != ids.length then return none
+  let items := rows.map fun p => s!"[{p.id % 512},{p.id / 512},{p.color}]"
+  return some [.text ("[" ++ ",".intercalate items ++ "]")]
+
 /-- Advance `cursor` and produce at most one batched delta frame for `rows`. -/
 def deltaStep (cursor : Int64) (rows : List PixelEvent) : Int64 × List WebSocket.Message :=
   match rows with
@@ -286,6 +300,7 @@ def readSubRouter (config : Config) (proxy : TrustedProxyConfig) (origin : Strin
     .read "stats" Routes.stats .anon fun _ => statsHandler,
     .ws "ws-pixels" Routes.wsPixels .anon
       (onConnect := fun r => do
+        if boardStream r.request then return .accept (0 : Int64) []
         let startCursor := parseAfterCursor r.request
         let checkAndRead : QueryM PixelPageDb Empty (Bool × Int64 × List PixelEvent) := do
           let (stillPresent, latestId) ← checkWsCursor startCursor
@@ -305,8 +320,9 @@ def readSubRouter (config : Config) (proxy : TrustedProxyConfig) (origin : Strin
           return .reject (Http.Response.text "failed to open pixel stream" 500))
       (onMessage := fun _ _ _ => return .close 1003 "push-only pixel stream")
       (watch := WsWatch.changesTotal
-        (topic := fun _ _ => "canvas")
-        (onChanges := fun _ _ cs => do
+        (topic := fun r _ => if boardStream r.request then "board" else "canvas")
+        (onChanges := fun _ topic cs => do
+          if topic == "board" then return ← boardChanges cs
           match PixelPageDb.pixel_eventsRef.keysFromChanges cs with
           | none => return none
           | some [] => return some []

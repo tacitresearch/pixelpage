@@ -120,7 +120,21 @@ def loopbackCore : IO (List (String × Bool)) := do
       let (_, conn', _) := conn.send lb2 (.text "hello")
       hasDelta && conn'.closed && conn'.closeCode == some 1003
     | .error _ => false
+  -- A stale notification names the key. Only the current row supplies its color.
+  let (lb3, stream) := lb1.connectWs (wsUpgradeReq [("stream", "1")] testOrigin)
+  let streamOk := match stream with
+    | .ok (conn, []) =>
+      let key := Db.Change.ofKey pixels.table [.int 10250]
+      let old := Db.Change.ofRow pixels.table [.int 10250, .int 4]
+      let (_, _, frames, _) := lb3.pollChanges {} {} [conn]
+        (.commit (Db.Version.ofCount 1) [old, key])
+      let (_, _, lost, _) := lb3.pollChanges {} {} [conn] (.lost (Db.Version.ofCount 2))
+      match frames, lost with
+      | [[.text update]], [[.text retry]] => update == "[[10,20,7]]" && shows retry "resync"
+      | _, _ => false
+    | _ => false
   return httpResults ++ [
+    ("pixelpage: board stream coalesces duplicate keys, reads current color and fails closed on loss", streamOk),
     ("pixelpage: WebSocket /ws/pixels rejects cross-origin upgrade with 403",
       match wsBadOrigin with | .error r => r.status == 403 | .ok _ => false),
     ("pixelpage: WebSocket /ws/pixels delivers delta batch on connect and closes 1003 on client frame",

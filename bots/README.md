@@ -16,9 +16,9 @@ Placement uses the live board before adding screenshot gridlines. Palette index 
 
 ## Worker lifecycle
 
-While idle the worker polls each replica's connection gauge every two seconds. It discounts the metrics requests and sockets opened by its own HTTP client. Once a viewer arrives the worker loads a complete snapshot and opens the live stream before painting. After the idle grace period it cancels the painters and closes their session, including queued requests. Generation history survives this sleep cycle.
+While idle the worker polls each replica's connection gauge every two seconds. It discounts the metrics requests and sockets opened by its own HTTP client. Once a viewer arrives the worker opens the live stream and loads a fresh snapshot before painting. After the idle grace period it cancels the painters and closes their session, including queued requests. Generation history survives this sleep cycle.
 
-Each participant fetches the board and cooldown, opens a WebSocket, consumes updates, polls stats and acts on their own cooldown. Participants share an HTTP connector and a board mirror. One additional stream updates that mirror. `BOT_TARGET` sets the simulated population (default 4,000), independent of real visitors. `BOT_RAMP_S` spreads arrivals over 60 seconds by default. `BOT_DEFENSE_S` defaults to 180. Model budgets govern shared art only. Worker logs distinguish open participants, cumulative unique writers and people defending. The page counts distinct successful painters over the last minute.
+Each participant opens a WebSocket, fetches the board and cooldown, consumes updates, polls stats and acts on their own cooldown. Participants share an HTTP connector and a board mirror. One additional stream decodes and updates that mirror. The load sockets count numeric triples in each text frame without constructing a separate board per connection. `BOT_TARGET` sets the simulated population (default 4,000), independent of real visitors. `BOT_RAMP_S` spreads arrivals over 60 seconds by default. `BOT_DEFENSE_S` defaults to 180. Model budgets govern shared art only. Worker logs distinguish open participants, cumulative unique writers and people defending. The page counts distinct successful painters over the last minute.
 
 ## Local population benchmark
 

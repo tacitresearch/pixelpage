@@ -12,8 +12,10 @@ import aiohttp
 
 
 def identity(index):
-    # Preserve existing participants' IPv4 identities. Beyond them the server
-    # groups IPv6 by /64, so place each additional participant in its own /64.
+    # Permute each block of addresses to spread adjacent joiners across keys.
+    # 28711 is coprime to 62500, so no two actors share an IPv4 address or IPv6 /64.
+    block, offset = divmod(index, 62500)
+    index = block * 62500 + offset * 28711 % 62500
     if index < 62500:
         return f"10.255.{index // 250}.{index % 250 + 1}"
     return str(IPv6Address((0xfd00 << 112) + ((index - 62500) << 64) + 1))
@@ -55,8 +57,8 @@ class Results:
                     statuses=dict(self.statuses), errors=dict(self.errors))
 
 
-async def participant(client, index, ramp_delay, cooldown, choose, finish, results, admissions=None):
-    """Snapshot, subscribe, poll stats and place pixels independently of other clients."""
+async def participant(client, index, ramp_delay, cooldown, choose, results, admissions=None):
+    """Subscribe, download the shared canvas, poll stats and place pixels independently of other clients."""
     headers = {"X-Forwarded-For": identity(index)}
     await asyncio.sleep(ramp_delay)
     next_write = 0
@@ -84,7 +86,6 @@ async def participant(client, index, ramp_delay, cooldown, choose, finish, resul
                     x, y, color = pixel
                     results.inflight += 1
                     delay = cooldown
-                    eid = None
                     start = time.monotonic()
                     try:
                         async with client.post("/api/pixels", headers=headers, allow_redirects=False,
@@ -92,7 +93,6 @@ async def participant(client, index, ramp_delay, cooldown, choose, finish, resul
                             results.statuses[response.status] += 1
                             if response.status == 200:
                                 event = await response.json()
-                                eid = event["event_id"]
                                 delay = max(delay, event["cooldown_ms"] / 1000 + .25)
                                 results.writers.add(index)
                                 results.latencies[round((time.monotonic() - start) * 1000)] += 1
@@ -106,17 +106,17 @@ async def participant(client, index, ramp_delay, cooldown, choose, finish, resul
                     finally:
                         results.inflight -= 1
                         next_write = time.monotonic() + delay + random.uniform(.05, .5)
-                        finish(pixel, eid)
             await asyncio.sleep(max(0, min(next_write, next_stats) - time.monotonic()))
 
     async def listen(ws):
         async for message in ws:
             if message.type != aiohttp.WSMsgType.TEXT:
                 break
-            batch = message.json()
-            if not isinstance(batch, list):
-                break
-            results.deliveries += len(batch)
+            # The mirror decodes and applies every [x,y,color]. Other sockets
+            # count the numeric triples without building thousands of identical lists.
+            if not message.data.startswith("["):
+                break  # resync
+            results.deliveries += message.data.count("[") - 1
 
     backoff = 2
     while True:
@@ -124,16 +124,15 @@ async def participant(client, index, ramp_delay, cooldown, choose, finish, resul
             await admissions.join()
         started = time.monotonic()
         try:
-            async with client.get("/api/canvas", headers=headers) as res:
-                res.raise_for_status()
-                cursor = int(res.headers["x-pixelpage-cursor"])
-                if len(await res.read()) != 512 * 512:
-                    raise ValueError("truncated snapshot")
-            async with client.get("/api/cooldown", headers=headers) as res:
-                res.raise_for_status()
-                remaining = (await res.json())["remaining_ms"]
-                next_write = max(next_write, time.monotonic() + remaining / 1000)
-            async with client.ws_connect(f"/ws/pixels?after={cursor}", headers=headers) as ws:
+            async with client.ws_connect("/ws/pixels?stream=1", headers=headers) as ws:
+                async with client.get("/api/canvas", headers=headers) as res:
+                    res.raise_for_status()
+                    if len(await res.read()) != 512 * 512:
+                        raise ValueError("truncated snapshot")
+                async with client.get("/api/cooldown", headers=headers) as res:
+                    res.raise_for_status()
+                    remaining = (await res.json())["remaining_ms"]
+                    next_write = max(next_write, time.monotonic() + remaining / 1000)
                 results.connected += 1
                 results.peak = max(results.peak, results.connected)
                 tasks = [asyncio.create_task(listen(ws)), asyncio.create_task(interact())]
@@ -173,7 +172,7 @@ async def benchmark(args, shard):
                                      timeout=aiohttp.ClientTimeout(total=30)) as client:
         async with asyncio.TaskGroup() as group:
             tasks = [group.create_task(participant(client, i, args.ramp * i / args.people, 0,
-                                                   choose, lambda pixel, eid: None, results)) for i in ids]
+                                                   choose, results)) for i in ids]
             await asyncio.sleep(args.ramp)
             before = results.statuses[200]
             minimum = results.connected

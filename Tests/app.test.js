@@ -41,38 +41,79 @@ function browser(fetch) {
   return { timers, frames, sockets, data, click, elements };
 }
 
-function snapshot(id, size = 512 * 512) {
-  return new Response(new Uint8Array(size), { headers: { "x-pixelpage-cursor": String(id) } });
+function snapshot(color = 0) {
+  return new Response(new Uint8Array(512 * 512).fill(color));
 }
 
-test("retry a failed boot and truncated snapshot, then reconnect once on resync", async () => {
-  const responses = [new Response(null, { status: 503 }), snapshot(2, 1), snapshot(3), snapshot(6)];
+async function retry(app) {
+  assert.equal(app.timers.size, 1);
+  const [fn] = app.timers.keys();
+  app.timers.delete(fn);
+  fn();
+  await flush();
+}
+
+test("retry a failed boot and invalid snapshots, then reconnect once on resync", async () => {
+  const responses = [new Response(null, { status: 503 }), new Response(new Uint8Array(1)),
+    snapshot(32), snapshot(), snapshot(6)];
   const app = browser(path => path === "/api/canvas" ? responses.shift() : Response.json({}));
   await flush();
-  function retry() {
-    assert.equal(app.timers.size, 1);
-    const [fn] = app.timers.keys();
-    app.timers.delete(fn);
-    return fn();
+  for (let i = 0; i < 3; i++) {
+    assert.equal(app.sockets[i].readyState, 3);
+    await retry(app);
   }
-  await retry();
-  assert.equal(app.sockets.length, 0);
-  await retry();
-  const [ws] = app.sockets;
-  assert.match(ws.url, /after=3$/);
+  const ws = app.sockets[3];
+  assert.match(ws.url, /stream=1$/);
   ws.sendBatch({ resync: true });
   assert.equal(ws.onmessage, null);
-  await retry();
-  assert.match(app.sockets[1].url, /after=6$/);
+  await retry(app);
+  assert.equal(app.sockets.length, 5);
+  assert.deepEqual([...app.data.slice(0, 4)], [190, 0, 57, 255]);
   assert.equal(app.frames.length, 1);
   app.frames.shift()();
   assert.equal(app.frames.length, 0);
 });
 
+test("subscribe before the snapshot and apply the latest buffered color per pixel", async () => {
+  let finish, options;
+  const app = browser((path, opts) => {
+    if (path !== "/api/canvas") return Response.json({});
+    options = opts;
+    return new Promise(resolve => { finish = resolve; });
+  });
+  assert.equal(options, undefined);
+  await flush();
+  assert.equal(options.cache, "no-store");
+  assert.equal(options.headers["Cache-Control"], "no-cache");
+  const [ws] = app.sockets;
+  ws.sendBatch([[0, 0, 6], [511, 511, 4]]);
+  ws.sendBatch([[0, 0, 0]]);
+  finish(snapshot(6));
+  await flush();
+  assert.deepEqual([...app.data.slice(0, 8)], [255, 255, 255, 255, 190, 0, 57, 255]);
+  assert.deepEqual([...app.data.slice(-4)], [0, 0, 0, 255]);
+});
+
+test("late snapshot from a closed socket cannot overwrite the replacement", async () => {
+  let finish;
+  const app = browser(path => {
+    if (path !== "/api/canvas") return Response.json({});
+    if (finish) return snapshot(4);
+    return new Promise(resolve => { finish = resolve; });
+  });
+  await flush();
+  app.sockets[0].sendBatch({resync: true});
+  await retry(app);
+  finish(snapshot(6));
+  await flush();
+  assert.deepEqual([...app.data.slice(0, 4)], [0, 0, 0, 255]);
+  assert.equal(app.timers.size, 1);
+});
+
 test("cancelled drags and double clicks do not paint twice, late writes cannot undo newer pixels", async () => {
   let finish, writes = 0;
   const app = browser(path => {
-    if (path === "/api/canvas") return snapshot(2);
+    if (path === "/api/canvas") return snapshot();
     if (path !== "/api/pixels") return Response.json({});
     writes++;
     return new Promise(resolve => { finish = resolve; });
@@ -82,7 +123,7 @@ test("cancelled drags and double clicks do not paint twice, late writes cannot u
   assert.equal(writes, 0);
   for (const type of ["pointerdown", "pointerup", "pointerdown", "pointerup"]) app.click(type);
   assert.equal(writes, 1);
-  app.sockets[0].sendBatch([[8, 0, 0, 6], [5, 1, 0, 4], [4, 0, 0, 0]]);
+  app.sockets[0].sendBatch([[0, 0, 0], [1, 0, 4], [0, 0, 6]]);
   finish(Response.json({ event_id: 7, cooldown_ms: 5000 }));
   await flush();
   assert.deepEqual([...app.data.slice(0, 8)], [190, 0, 57, 255, 0, 0, 0, 255]);
@@ -93,19 +134,18 @@ test("cancelled drags and double clicks do not paint twice, late writes cannot u
 });
 
 test("reconnect after a dropped socket and recover from malformed deltas", async () => {
-  let cursor = 10;
-  const app = browser(path => path === "/api/canvas" ? snapshot(cursor++) : Response.json({ active_users: 7 }));
+  const app = browser(path => path === "/api/canvas" ? snapshot() : Response.json({ active_users: 7 }));
   await flush();
   assert.equal(app.elements["status-text"].textContent, "7 active");
   app.sockets[0].close();
   assert.equal(app.elements["status-text"].textContent, "Reconnecting...");
-  assert.equal(app.timers.size, 1);
-  const [retry] = app.timers.keys();
-  app.timers.delete(retry);
-  await retry();
-  await flush();
-  assert.match(app.sockets[1].url, /after=11$/);
-  app.sockets[1].sendBatch([[12, 512, 0, 4]]);
-  assert.equal(app.sockets[1].readyState, 3);
-  assert.equal(app.timers.size, 1);
+  for (const invalid of [[512, 0, 4], [12, 0, 0, 4], [0, 0, 32], null]) {
+    await retry(app);
+    const ws = app.sockets.at(-1);
+    assert.match(ws.url, /stream=1$/);
+    ws.sendBatch([[0, 0, 6], invalid]);
+    assert.equal(ws.readyState, 3);
+    assert.deepEqual([...app.data.slice(0, 4)], [255, 255, 255, 255]);
+    assert.equal(app.timers.size, 1);
+  }
 });

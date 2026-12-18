@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -41,7 +42,7 @@ def run(args):
     origin = f"http://127.0.0.1:{port}"
     env = dict(PATH=os.environ["PATH"], DATABASE_URL=db, LANES_ORIGIN=origin,
                LANES_LIVE_KEY=secrets.token_hex(32), PIXELPAGE_TRUSTED_CIDRS="127.0.0.1/32",
-               PIXELPAGE_CONNECTIONS_MAX=str(args.connections))
+               PIXELPAGE_DB_POOL_MAX=str(args.pool), PIXELPAGE_CONNECTIONS_MAX=str(args.connections))
     server = subprocess.Popen([args.binary, str(port)], env=env, stdout=sys.stderr)
     try:
         for _ in range(100):
@@ -61,17 +62,23 @@ def run(args):
             command.append("--hotspot")
         peaks = [0] * 4
         deadline = time.monotonic() + args.ramp + args.duration + 60
-        with subprocess.Popen(command) as load:
+        missed = 0
+        with subprocess.Popen(command, start_new_session=True) as load:
             try:
                 while load.poll() is None:
                     if time.monotonic() > deadline:
                         raise TimeoutError("load generator")
-                    sample = [int(v or 0) for v in sql(SAMPLE).split("|")]
-                    peaks = list(map(max, peaks, sample))
+                    try:
+                        sample = [int(v or 0) for v in sql(SAMPLE).split("|")]
+                        peaks = list(map(max, peaks, sample))
+                    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                        missed += 1
                     time.sleep(.5)
             finally:
                 if load.poll() is None:
-                    load.terminate()
+                    os.killpg(load.pid, signal.SIGTERM)
+        if missed:
+            print(json.dumps({"missed_database_samples": missed}))
         print(json.dumps(dict(zip(["peak_idle_transactions", "oldest_ms", "peak_si_read_locks",
                                    "max_pred_locks_per_transaction"], peaks))))
         with urlopen(origin + "/metrics", timeout=10) as response:
@@ -91,6 +98,7 @@ if __name__ == "__main__":
     parser.add_argument("--binary", default=".lake/build/bin/pixelpage")
     parser.add_argument("--metrics", type=Path, required=True)
     parser.add_argument("--people", type=int, required=True)
+    parser.add_argument("--pool", type=int, default=24)
     parser.add_argument("--connections", type=int, default=8192)
     parser.add_argument("--processes", type=int, default=5)
     parser.add_argument("--ramp", type=float, default=36)

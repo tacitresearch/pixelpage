@@ -85,4 +85,13 @@ class People(unittest.TestCase):
         self.assertEqual(len(rotated), len(people))
 
     def test_distinct_identities(self):
-        self.assertEqual(len({identity(i) for i in range(100000)}), 100000)
+        from ipaddress import ip_address
+
+        def key(i):
+            ip = ip_address(identity(i))
+            return (ip.version, int(ip) if ip.version == 4 else int(ip) >> 64)
+
+        self.assertEqual(len({key(i) for i in range(125001)}), 125001)
+        self.assertEqual(len({identity(i).rsplit(".", 1)[0] for i in range(1000)}), 250)
+        self.assertEqual(key(62499)[0], 4)
+        self.assertEqual(key(62500)[0], 6)

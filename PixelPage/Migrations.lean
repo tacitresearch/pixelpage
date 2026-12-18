@@ -57,7 +57,7 @@ def migration0002 : Db.Migration :=
   Migration.ofOps "0002_pixels"
       [ .rawSql "LOCK TABLE chunks IN ACCESS EXCLUSIVE MODE" "SELECT 1" id
       , .createTable { name := "pixels", columns := [{ name := "id", ty := .int },
-          { name := "color", ty := .int }], key := 1 }
+          { name := "color", ty := .int }], key := 1, live := true }
       , (.rawSql
           "INSERT INTO pixels (id, color)
            SELECT (chunk_id / 32 * 16 + i / 16) * 512 + chunk_id % 32 * 16 + i % 16, get_byte(pixels, i)

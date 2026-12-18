@@ -42,7 +42,7 @@ lanes_data structure PixelRow where
   id : Int64
   color : Int64
   deriving DecidableEq, Repr, Hashable
-  table pixels key id
+  live table pixels key id
 
 /-- One committed pixel placement event. Marked `live table` so PostgreSQL announces commits in
 `lanes_announced` to wake WebSocket `watch` queries across replicas. -/
