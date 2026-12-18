@@ -196,3 +196,23 @@ The 10,000 run allowed 32,768 connections and failed. It recorded 19,909
 stream closures and 27 missed database samples. The driver, application and
 database shared one host. Repeat with separate hosts to isolate saturation
 before drawing conclusions about server capacity.
+
+## Populated-board check
+
+Add `--prefill --pool 64 --people 4000 --processes 5 --ramp 36 --duration 30`
+to the scale command against a fresh database. This seeds all 262,144 pixels
+before the ramp. A production refresh of 251,907 stored pixels took 1.1–1.5 s,
+exceeding the original one-second sharing window. Clients waiting on a slow
+refresh received 503s even when the initiating request succeeded.
+
+| Shared canvas window | Min connected | End writers | Placements/s | p95 | Placement 503s |
+|---:|---:|---:|---:|---:|---:|
+| 1 s | 3,999 | 4,000 | 719.35 | 10 ms | 1 |
+| 5 s | 4,000 | 4,000 | 715.35 | 24 ms | 0 |
+
+Both tests ran on the same developer laptop while other checks ran. Local
+reads were faster than production. These are functional load checks, and
+the latency difference cannot be attributed to the window alone. The second
+run had eight requests still in flight at cutoff. Browser synchronization
+and the worker mirror bypass sharing. The shared reads exercise the
+individual simulated clients that consume updates without rendering.
