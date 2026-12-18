@@ -657,10 +657,15 @@ async def scrape_connections(url: URL, token: str) -> int | None:
             return max(0, int(match[1]) - 1)
 
     try:
-        async with asyncio.timeout(5), aiohttp.ClientSession(headers=headers) as client:
+        async with asyncio.timeout(5), aiohttp.ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=3)) as client:
             addresses = await asyncio.get_running_loop().getaddrinfo(url.host, url.port, type=socket.SOCK_STREAM)
             ips = {addr[4][0] for addr in addresses}
-            return sum(await asyncio.gather(*(count(ip) for ip in ips)))
+            # DNS can include a closed IPv6 listener alongside healthy IPv4 replicas.
+            results = await asyncio.gather(*(count(ip) for ip in ips), return_exceptions=True)
+            counts = [value for value in results if isinstance(value, int)]
+            if counts:
+                return sum(counts)
+            raise OSError("no reachable metrics endpoint")
     except (OSError, aiohttp.ClientError, ValueError) as exc:
         print(f"[monitor] metrics unavailable: {exc}")
         return None

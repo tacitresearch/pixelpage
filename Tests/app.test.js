@@ -91,3 +91,21 @@ test("cancelled drags and double clicks do not paint twice, late writes cannot u
   app.click("pointerup");
   assert.equal(writes, 1);
 });
+
+test("reconnect after a dropped socket and recover from malformed deltas", async () => {
+  let cursor = 10;
+  const app = browser(path => path === "/api/canvas" ? snapshot(cursor++) : Response.json({ active_users: 7 }));
+  await flush();
+  assert.equal(app.elements["status-text"].textContent, "7 active");
+  app.sockets[0].close();
+  assert.equal(app.elements["status-text"].textContent, "Reconnecting...");
+  assert.equal(app.timers.size, 1);
+  const [retry] = app.timers.keys();
+  app.timers.delete(retry);
+  await retry();
+  await flush();
+  assert.match(app.sockets[1].url, /after=11$/);
+  app.sockets[1].sendBatch([[12, 512, 0, 4]]);
+  assert.equal(app.sockets[1].readyState, 3);
+  assert.equal(app.timers.size, 1);
+});
