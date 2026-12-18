@@ -16,6 +16,17 @@ class Worker(unittest.IsolatedAsyncioTestCase):
             bots.apply_event(board, versions, event)
         self.assertEqual(list(board), [6, 3])
 
+    async def test_unreachable_address_does_not_hide_visitors(self):
+        async def metrics(request):
+            return web.Response(text="lanes_http_connections 2\n")
+
+        app = web.Application()
+        app.router.add_get("/metrics", metrics)
+        async with TestServer(app, host="127.0.0.1") as server:
+            addresses = [(0, 0, 0, "", (ip, server.port)) for ip in ("::1", "127.0.0.1")]
+            with patch.object(asyncio.get_running_loop(), "getaddrinfo", return_value=addresses):
+                self.assertEqual(await bots.scrape_connections(server.make_url("/"), ""), 1)
+
     async def test_wake_after_idle_with_busy_pool(self):
         visitors = 1
         sockets = set()
