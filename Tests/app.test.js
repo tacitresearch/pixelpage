@@ -123,6 +123,8 @@ test("cancelled drags and double clicks do not paint twice, late writes cannot u
   assert.equal(writes, 0);
   for (const type of ["pointerdown", "pointerup", "pointerdown", "pointerup"]) app.click(type);
   assert.equal(writes, 1);
+  assert.equal(app.elements.cooldown.textContent, "Placing…");
+  assert.match(app.elements.toast.textContent, /previous pixel/);
   app.sockets[0].sendBatch([[0, 0, 0], [1, 0, 4], [0, 0, 6]]);
   finish(Response.json({ event_id: 7, cooldown_ms: 5000 }));
   await flush();
@@ -147,5 +149,60 @@ test("reconnect after a dropped socket and recover from malformed deltas", async
     assert.equal(ws.readyState, 3);
     assert.deepEqual([...app.data.slice(0, 4)], [255, 255, 255, 255]);
     assert.equal(app.timers.size, 1);
+  }
+});
+
+test("a saved pixel missing from the stream is recovered without retrying the write", async () => {
+  let reads = 0, writes = 0;
+  const app = browser(path => {
+    if (path === "/api/canvas") return snapshot(reads++ ? 4 : 0);
+    if (path === "/api/pixels") writes++;
+    return Response.json({});
+  });
+  await flush();
+  app.click("pointerdown");
+  app.click("pointerup");
+  await flush();
+  assert.match(app.elements.toast.textContent, /Pixel saved at/);
+  const [check] = [...app.timers].find(([, ms]) => ms === 1500);
+  await check();
+  assert.equal(writes, 1);
+  assert.equal(reads, 2);
+  assert.deepEqual([...app.data.slice(0, 8)], [0, 0, 0, 255, 255, 255, 255, 255]);
+});
+
+test("live edits win over a verification snapshot in flight", async () => {
+  let finish, reads = 0;
+  const app = browser(path => {
+    if (path !== "/api/canvas") return Response.json({});
+    if (!reads++) return snapshot();
+    return new Promise(resolve => { finish = resolve; });
+  });
+  await flush();
+  app.click("pointerdown");
+  app.click("pointerup");
+  await flush();
+  const [check] = [...app.timers].find(([, ms]) => ms === 1500);
+  const done = check();
+  app.sockets[0].sendBatch([[0, 0, 6]]);
+  finish(snapshot(4));
+  await done;
+  assert.deepEqual([...app.data.slice(0, 4)], [190, 0, 57, 255]);
+});
+
+test("same-color placements and failed requests give feedback and release the button", async () => {
+  const replies = [Response.json({}), new Response(null, { status: 503 })];
+  const app = browser(path => {
+    if (path === "/api/canvas") return snapshot(4);
+    return path === "/api/pixels" ? replies.shift() : Response.json({});
+  });
+  await flush();
+  for (const message of [/already that color/, /503/]) {
+    app.click("pointerdown");
+    app.click("pointerup");
+    await flush();
+    assert.match(app.elements.toast.textContent, message);
+    assert.equal(app.elements.cooldown.textContent, "Ready");
+    assert.ok(![...app.timers.values()].includes(1500));
   }
 });
