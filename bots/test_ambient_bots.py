@@ -5,9 +5,8 @@ import random
 import unittest
 from unittest.mock import patch
 
-from PIL import Image
-
 import ambient_bots as bots
+from PIL import Image
 
 
 class Artists(unittest.TestCase):

@@ -10,8 +10,14 @@ Interaction weights reserve part of each placement category. For example, rainbo
 
 Placement uses the live board before adding screenshot gridlines. Palette index zero (white) counts as empty, including white paint. Noise uses Shannon entropy of the colors in a candidate rectangle. Gaps and connections use painted strips around its edges as a heuristic. Behind, near, gap, connection and empty placements skip painted pixels and active blueprints. The latest active overlay gets priority when squads defend the same pixel.
 
-Run the offline tests from the Pixelpage root with Pillow installed.
+## Worker lifecycle
+
+While idle the worker polls each replica's connection gauge every two seconds. It discounts the metrics requests and sockets opened by its own HTTP client. Once a viewer arrives the worker loads a complete snapshot and opens the live stream before painting. After the idle grace period it cancels the painters and closes their session, including queued requests. Generation history survives this sleep cycle.
+
+Run the local tests with Python 3.11+ and Node 22 from the Pixelpage root. The worker test binds a temporary loopback port. The scripts in `scripts/` use only the standard library.
 
 ```sh
+python3 -m pip install pillow "aiohttp>=3.12,<4"
+node --test Tests/app.test.js
 python3 -m unittest discover -s bots -v
 ```
