@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from weakref import WeakSet
 
 import aiohttp
-from participants import Results, participant
+from participants import Admissions, Results, participant
 from PIL import Image, ImageDraw
 from scheduler import Budget, Gallery, Person
 from yarl import URL
@@ -803,7 +803,7 @@ async def run():
             print(f"[ai_director] spawned {mural.name} at {mural.x0},{mural.y0} "
                   f"[{meta}]", flush=True)
 
-    async def simulate(client, index, person):
+    async def simulate(client, index, person, admissions):
         def choose():
             if ready.is_set():
                 return person.choose(time.monotonic(), gallery.matches)
@@ -814,7 +814,7 @@ async def run():
                 apply_event(board, versions, (eid, *pixel))
                 person.inspect(time.monotonic(), gallery.matches)
 
-        await participant(client, index, ramp * index / target_bots, cooldown_s, choose, finish, results)
+        await participant(client, index, 0, cooldown_s, choose, finish, results, admissions)
 
     async def paint():
         # The participant population bounds requests: each has one stream and
@@ -826,8 +826,9 @@ async def run():
             async with asyncio.TaskGroup() as workers:
                 workers.create_task(mirror(client, board, versions, ready))
                 await ready.wait()
+                admissions = Admissions(ramp / target_bots)
                 for index, person in enumerate(people):
-                    workers.create_task(simulate(client, index, person))
+                    workers.create_task(simulate(client, index, person, admissions))
 
     painting = None
 

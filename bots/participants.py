@@ -19,6 +19,28 @@ def identity(index):
     return str(IPv6Address((0xfd00 << 112) + ((index - 62500) << 64) + 1))
 
 
+class Admissions:
+    """Stagger new sessions and retries. Give the service time to drain after a refusal."""
+
+    def __init__(self, spacing):
+        self.spacing = spacing
+        self.next_at = 0
+        self.recover_until = 0
+        self.lock = asyncio.Lock()
+
+    def overload(self):
+        now = time.monotonic()
+        self.next_at = max(self.next_at, now + 5)
+        self.recover_until = now + 30
+
+    async def join(self):
+        async with self.lock:
+            while (delay := self.next_at - time.monotonic()) > 0:
+                await asyncio.sleep(delay)
+            now = time.monotonic()
+            self.next_at = now + self.spacing * (8 if now < self.recover_until else 1)
+
+
 class Results:
     def __init__(self):
         self.connected = self.peak = self.deliveries = self.inflight = 0
@@ -33,7 +55,7 @@ class Results:
                     statuses=dict(self.statuses), errors=dict(self.errors))
 
 
-async def participant(client, index, ramp_delay, cooldown, choose, finish, results):
+async def participant(client, index, ramp_delay, cooldown, choose, finish, results, admissions=None):
     """Snapshot, subscribe, poll stats and place pixels independently of other clients."""
     headers = {"X-Forwarded-For": identity(index)}
     await asyncio.sleep(ramp_delay)
@@ -75,6 +97,8 @@ async def participant(client, index, ramp_delay, cooldown, choose, finish, resul
                                 results.writers.add(index)
                                 results.latencies[round((time.monotonic() - start) * 1000)] += 1
                             else:
+                                if response.status == 503 and admissions:
+                                    admissions.overload()
                                 await response.read()
                                 delay = max(1, float(response.headers.get("Retry-After", 1)))
                     except (aiohttp.ClientError, OSError, ValueError, KeyError, TypeError):
@@ -94,7 +118,11 @@ async def participant(client, index, ramp_delay, cooldown, choose, finish, resul
                 break
             results.deliveries += len(batch)
 
+    backoff = 2
     while True:
+        if admissions:
+            await admissions.join()
+        started = time.monotonic()
         try:
             async with client.get("/api/canvas", headers=headers) as res:
                 res.raise_for_status()
@@ -121,7 +149,12 @@ async def participant(client, index, ramp_delay, cooldown, choose, finish, resul
                     await asyncio.gather(*tasks, return_exceptions=True)
         except (aiohttp.ClientError, OSError, ValueError, KeyError, TypeError) as exc:
             results.errors[type(exc).__name__] += 1
-        await asyncio.sleep(random.uniform(1, 4))
+            if admissions:
+                admissions.overload()
+        if time.monotonic() - started > 30:
+            backoff = 2
+        await asyncio.sleep(random.uniform(backoff / 2, backoff))
+        backoff = min(60, backoff * 2)
 
 
 async def benchmark(args, shard):

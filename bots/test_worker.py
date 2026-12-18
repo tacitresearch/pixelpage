@@ -117,3 +117,18 @@ class Worker(unittest.IsolatedAsyncioTestCase):
                     worker.cancel()
                     with self.assertRaises(asyncio.CancelledError):
                         await worker
+
+    async def test_overload_pauses_join_and_rechecks_after_sleep(self):
+        from participants import Admissions
+        gate = Admissions(.01)
+        with patch("participants.time", monotonic=lambda: now):
+            now = 10
+            await gate.join()
+            gate.overload()
+            self.assertEqual(gate.next_at, 15)
+            now = 15
+            await gate.join()
+            self.assertAlmostEqual(gate.next_at, 15.08)
+            now = 41
+            await gate.join()
+            self.assertAlmostEqual(gate.next_at, 41.01)
