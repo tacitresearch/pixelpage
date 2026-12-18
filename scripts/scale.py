@@ -55,6 +55,13 @@ def run(args):
                 time.sleep(.1)
         else:
             raise TimeoutError("server startup")
+        if args.prefill:
+            # Seed the migrated fixture before opening any streams or measuring load.
+            sql("INSERT INTO pixels (id, color) SELECT i, 1 + i % 31 FROM generate_series(0, 262143) AS ids(i)")
+            sql("ANALYZE pixels")
+            if sql("SELECT count(*) FROM pixels") != "262144":
+                raise RuntimeError("incomplete board prefill")
+            print(json.dumps({"prefilled_pixels": 262144}), flush=True)
         command = [sys.executable, "bots/participants.py", "--port", str(port),
                    "--people", str(args.people), "--ramp", str(args.ramp),
                    "--duration", str(args.duration), "--processes", str(args.processes)]
@@ -103,5 +110,7 @@ if __name__ == "__main__":
     parser.add_argument("--processes", type=int, default=5)
     parser.add_argument("--ramp", type=float, default=36)
     parser.add_argument("--duration", type=float, default=15)
+    parser.add_argument("--prefill", action="store_true",
+                        help="Seed all 512×512 pixel rows before starting participants.")
     parser.add_argument("--hotspot", action="store_true")
     sys.exit(run(parser.parse_args()))

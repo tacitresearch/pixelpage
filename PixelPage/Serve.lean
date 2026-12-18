@@ -21,7 +21,7 @@ def app (s : Setup) : App.Config PixelPageDb PixelError Cmd :=
     router := fun origin => Web.router s.config proxy origin
     env := some s.env
     options := fun _ opts => { opts with publicSnapshots :=
-      [{ endpoint := "canvas", path := ["api", "canvas"], metadata := ["x-pixelpage-cursor"] },
+      [{ endpoint := "canvas", windowMs := 5000, path := ["api", "canvas"], metadata := ["x-pixelpage-cursor"] },
        { endpoint := "stats", path := ["api", "stats"] }] }
     server := { App.serverConfig with
       cores := 0

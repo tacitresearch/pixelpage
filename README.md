@@ -5,7 +5,7 @@ A collaborative **512×512** real-time pixel canvas built on [Lean on Lanes](htt
 ## Architecture
 
 - The board has 262,144 independently keyed pixels. Blank locations need no row. Each update replaces one pixel and records the event and actor cooldown in a single serializable transaction. Concurrent writers can still have serialization conflicts.
-- Each process shares the public board and stats reads for up to one second. A cold read reconstructs the 256 KiB board in keyset pages in one transaction. A large board takes more time to rebuild than the previous chunk layout.
+- Each process shares anonymous board reads for up to five seconds and stats for one second, including time spent loading. Browsers and the worker mirror bypass sharing for fresh synchronization. A cold read reconstructs the 256 KiB board in keyset pages in one transaction. A large board takes more time to rebuild than the previous chunk layout.
 - **Board synchronization** opens `/ws/pixels?stream=1` before fetching `/api/canvas` with `Cache-Control: no-cache`. The browser overlays buffered updates on the 256 KiB snapshot. Ordered frames contain batches of `[x,y,color]` read from the current pixel rows. A resync restarts the handshake. Placement acknowledgments only update cooldowns.
 - The legacy `?after=<id>` stream and `X-PixelPage-Cursor` remain available for diagnostics. IDs identify events but can commit out of order. Do not use them as a reliable resume position.
 - **Zero accounts, multi-layer rate limiting:**
