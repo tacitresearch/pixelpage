@@ -139,3 +139,32 @@ with IDs below its snapshot cursor. Exact IDs depend on connection scheduling.
 Before relying on incremental replay, test a resume token that orders committed
 changes, including late commits, reconnects and retention gaps. Retain the
 authoritative snapshot fallback when continuity cannot be established.
+
+### Follow-up on the reviewed runtime (84da195e)
+
+Repeating the listener phases in descending order produced 639 failures and
+288 ms p95 at 10,000 listeners on a fresh board. At the end, with zero
+listeners, p95 fell to 1.8 ms with zero failures. Board growth alone does
+not explain the result. All 639 failures exhausted serialization retries.
+
+At 10,000 listeners and 400 offered writes/s, changing synthetic IPv4
+assignment had a large effect. Four 3,200-write phases in the order
+sequential, dispersed, dispersed, sequential produced 607, 3, 0 and 396
+HTTP 503s respectively. Dispersal used (index × 28711) mod 62497 before
+the existing identity function. Each phase had a six-second pause. This
+suggests key locality affects contention. It does not identify a specific
+index as the cause.
+
+With the full 10,000-participant workload, dispersed identities still ended
+at 4,189 connected with 6,653 placement 503s. Sequential identities ended
+at 3,920 with 10,238 placement 503s. The latter run made 36,545 cooldown
+queries and 28,575 catch-up queries. The server reported 10,686 unavailable
+placement calls and 122 exhausted conflicts.
+
+A separate temporary diagnostic build tagged the two resync messages.
+Of 5,823 observed resync messages, 5,780 came from the live watch loss
+handler and 43 from the connection handler. These are messages, not unique
+users or independent failures. A single shared loss can affect many clients.
+The next measurement should distinguish shared topic loss, query failures,
+queue overflow and per-client catch-up exhaustion before changing limits.
+Preserve fail-closed resync until replay continuity is established.
