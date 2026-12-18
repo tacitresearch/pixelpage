@@ -51,6 +51,12 @@ class Worker(unittest.IsolatedAsyncioTestCase):
         writing, closed, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
         sessions = []
 
+        writes = set()
+
+        async def info(request):
+            sockets.add(request.transport)
+            return web.json_response({"remaining_ms": 0, "active_users": 1})
+
         async def metrics(request):
             live = sum(not s.is_closing() for s in sockets)
             return web.Response(text=f"lanes_http_connections {visitors + live + 1}\n")
@@ -63,7 +69,7 @@ class Worker(unittest.IsolatedAsyncioTestCase):
             sockets.add(request.transport)
             ws = web.WebSocketResponse()
             await ws.prepare(request)
-            sessions.append(request.query["after"])
+            sessions.append(request.headers["X-Forwarded-For"])
             async for _ in ws:
                 pass
             closed.set()
@@ -71,17 +77,20 @@ class Worker(unittest.IsolatedAsyncioTestCase):
 
         async def pixel(request):
             sockets.add(request.transport)
-            if len(sessions) > 1 or len(sockets) >= 3:
+            actor = request.headers["X-Forwarded-For"]
+            writes.add(actor)
+            if len(writes) == 12:
                 writing.set()
             await release.wait()
-            return web.json_response({"event_id": 1})
+            return web.json_response({"event_id": 1, "cooldown_ms": 5000})
 
         app = web.Application()
-        app.add_routes([web.get("/metrics", metrics), web.get("/api/canvas", canvas),
+        app.add_routes([web.get("/api/cooldown", info), web.get("/api/stats", info),
+                        web.get("/metrics", metrics), web.get("/api/canvas", canvas),
                         web.get("/ws/pixels", stream), web.post("/api/pixels", pixel)])
         async with TestServer(app) as server:
             env = {"PIXELPAGE_INTERNAL_URL": str(server.make_url("/")), "BOT_TARGET": "12",
-                   "BOT_POOL_SIZE": "2", "BOT_IDLE_GRACE_S": "0", "BOT_COOLDOWN_S": "0.01"}
+                   "BOT_RAMP_S": "0.2", "BOT_IDLE_GRACE_S": "0", "BOT_COOLDOWN_S": "0.01"}
             loop = asyncio.get_running_loop()
             addresses = [(0, 0, 0, "", (ip, server.port)) for ip in ("::1", "127.0.0.1")]
             with (patch.dict(os.environ, env, clear=True),
@@ -90,13 +99,16 @@ class Worker(unittest.IsolatedAsyncioTestCase):
                 worker = asyncio.create_task(bots.run())
                 try:
                     await asyncio.wait_for(writing.wait(), 5)
+                    self.assertEqual(len(sessions), 13)  # one shared plan plus twelve participant streams
                     visitors = 0
                     await asyncio.wait_for(closed.wait(), 6)
                     release.set()
+                    writes.clear()
                     writing.clear()
                     visitors = 1
                     await asyncio.wait_for(writing.wait(), 6)
-                    self.assertEqual(sessions, ["0", "0"])
+                    self.assertEqual(len(sessions), 26)
+                    self.assertTrue(writes.issubset(set(sessions[13:])))
                 finally:
                     release.set()
                     worker.cancel()
