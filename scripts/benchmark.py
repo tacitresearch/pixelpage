@@ -3,7 +3,7 @@
 Quantitative contention & WebSocket fan-out benchmark suite for PixelPage (Lean on Lanes).
 
 Measures:
-  - Spread writes (1,024 chunks) vs. 4-chunk territory war vs. 1-chunk hot-spot contention
+  - Spread writes (512×512) vs. 32×32 territory war vs. 16×16 hot-spot contention
   - PostgreSQL SERIALIZABLE conflict rate & retry amplification via Lanes `/metrics`
   - WebSocket `Http.Endpoint.ws` fan-out scaling (0, 25, 100, 250 concurrent viewers)
   - End-to-end delta delivery latency (HTTP 200 commit -> WS frame receipt)
@@ -131,7 +131,8 @@ async def run_scenario(name: str, host: str, port: int, ssl_ctx, origin: str, pi
         "name": name,
         "writers": writers,
         "viewers": viewers,
-        "chunks_targeted": ((max_coord // 16) + 1) ** 2,
+        "chunks_targeted": ((max_coord // 16) + 1) ** 2,  # legacy 16×16 comparison grid
+        "pixels_targeted": (max_coord + 1) ** 2,
         "duration_s": round(elapsed, 2),
         "writes_200": ok_200,
         "statuses": stats["statuses"],
@@ -170,9 +171,9 @@ async def main_async(args):
     host, port, ssl_ctx, origin = endpoint(args.url)
 
     scenarios = [
-        ("S1: Spread (1024 chunks, 0 WS)", 32, 0, 511, args.duration),
-        ("S2: Territory War (4 chunks, 0 WS)", 32, 0, 31, args.duration),
-        ("S3: Hot-Spot (1 chunk, 0 WS)", 32, 0, 15, args.duration),
+        ("S1: Spread (512×512, 0 WS)", 32, 0, 511, args.duration),
+        ("S2: Territory War (32×32, 0 WS)", 32, 0, 31, args.duration),
+        ("S3: Hot-Spot (16×16, 0 WS)", 32, 0, 15, args.duration),
         ("S4: Spread + 25 WS Viewers", 16, 25, 511, args.duration),
         ("S5: Spread + 100 WS Viewers", 16, 100, 511, args.duration),
         ("S6: Spread + 250 WS Viewers", 16, 250, 511, args.duration),

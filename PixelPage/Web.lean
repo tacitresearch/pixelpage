@@ -189,7 +189,7 @@ def Page : Html :=
 def homeHandler : Http.ReadHandlerM PixelPageDb PixelError Http.Response :=
   return .html Page.document
 
-/-- `GET /api/canvas`: materialize all non-empty chunks into a 256 KiB binary buffer and attach
+/-- `GET /api/canvas`: materialize all painted pixels into a 256 KiB binary buffer and attach
 the latest event id in `X-PixelPage-Cursor`. -/
 def canvasHandler : Http.ReadHandlerM PixelPageDb PixelError Http.Response := do
   match ← Http.HandlerM.query loadCanvas.ofTotal with
@@ -199,7 +199,7 @@ def canvasHandler : Http.ReadHandlerM PixelPageDb PixelError Http.Response := do
       status := 200
       headers := [
         ("content-type", "application/octet-stream"),
-        ("cache-control", "public, max-age=1, stale-while-revalidate=5"),
+        ("cache-control", "public, max-age=1"),
         ("x-pixelpage-cursor", toString snap.cursor)
       ]
       body := raw
@@ -222,7 +222,7 @@ def statsHandler : Http.ReadHandlerM PixelPageDb PixelError Http.Response := do
   match ← Http.HandlerM.query countActiveActors.ofTotal with
   | .ok active =>
     return (Http.Response.ofJson ({ active_users := active, window_ms := activeWindowMs } : StatsResponse) 200)
-      |>.withHeader "cache-control" "public, max-age=2, stale-while-revalidate=5"
+      |>.withHeader "cache-control" "public, max-age=1"
   | .error _ =>
     return Http.Response.ofJson ({ error := "internal", message := "failed to read stats" } : ErrorResponse) 500
 
@@ -292,7 +292,8 @@ def readSubRouter (config : Config) (proxy : TrustedProxyConfig) (origin : Strin
           if !stillPresent then
             return (false, latestId, [])
           else
-            let rows ← eventsAfter startCursor 1024
+            let rows ← eventsAfter startCursor 1025
+            if rows.length > 1024 then return (false, startCursor, [])
             return (true, startCursor, rows)
         match ← Http.HandlerM.query checkAndRead.ofTotal with
         | .ok (false, latestId, _) =>

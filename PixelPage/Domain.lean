@@ -29,18 +29,26 @@ def cooldownRemainingMs (lastMs nowMs : Int64) (cooldownMs : CooldownMs) : Nat :
 
 /-- Full canvas snapshot with the latest event cursor id (`0` when no events exist yet). -/
 structure CanvasSnapshot where
-  chunks : List ChunkRow
+  pixels : List PixelRow
   cursor : Int64
   deriving DecidableEq, Repr
 
-/-- Load all non-empty chunks and the latest `pixel_events` id in one pipelined 1-RTT
-`SERIALIZABLE READ ONLY` query. -/
+/-- Keyset pages stay in the same serializable snapshot. The largest valid board
+needs 27 pages at the 10,000 row scan bound. -/
+private def loadPixels (afterId : Int64) : Nat → QueryM PixelPageDb Empty (List PixelRow)
+  | 0 => return []
+  | n + 1 => do
+    let rows ← PixelPageDb.pixelsRef.scanKeyset .true_
+      (KeysetOrder.of1 pixels.col.id .asc) (.after afterId) Sql.Scan.limit_max
+    if rows.length < Sql.Scan.limit_max then return rows
+    let some last := rows.getLast? | return []
+    return rows ++ (← loadPixels last.id n)
+
+/-- Match the cursor and the board in one transaction, even when the board spans pages. -/
 def loadCanvas : QueryM PixelPageDb Empty CanvasSnapshot := do
-  let (chunks, latest) ← DbM.both
-    (PixelPageDb.chunksRef.scanWhere .true_ chunks.col.chunk_id.asc chunkCount)
-    (PixelPageDb.pixel_eventsRef.scanWhere .true_ pixel_events.col.id.desc 1)
-  let cursor := (latest.head?.map (·.id)).getD 0
-  return { chunks, cursor }
+  let latest ← PixelPageDb.pixel_eventsRef.scanWhere .true_ pixel_events.col.id.desc 1
+  let rows ← loadPixels (-1) (boardWidth * boardHeight / Sql.Scan.limit_max + 1)
+  return { pixels := rows, cursor := (latest.head?.map (·.id)).getD 0 }
 
 /-- Current remaining cooldown in milliseconds for `actorKey` (`0` if ready to place). -/
 def checkCooldown (cooldownMs : CooldownMs) (actorKey : String) : QueryM PixelPageDb Empty Nat := do
@@ -88,33 +96,24 @@ structure PlacementResult where
   next_allowed_ms : Int64
   deriving DecidableEq, Repr
 
-/-- Atomically check `actorKey`'s cooldown, update the target 16×16 chunk, record the new cooldown
-timestamp, and append a `pixel_events` row in one `SERIALIZABLE` transaction (pipelining both reads
-into 1 RTT via `DbM.both` and all three writes + `lanes_announced` + `COMMIT` into 1 terminal RTT
-via `DbM.both3`). -/
+/-- One transaction checks the cooldown, updates the pixel and actor, and appends the event. -/
 def placePixel (cooldownMs : CooldownMs) (actorKey : String) (x y : Coord) (color : ColorIdx) :
     TxnM PixelPageDb PixelError PlacementResult := do
   let now ← DbM.nowMs
-  let cid := chunkIdOf x y
-  let (prev?, curChunk?) ← DbM.both
-    (PixelPageDb.cooldownsRef.get actorKey)
-    (PixelPageDb.chunksRef.get cid)
+  let prev? ← PixelPageDb.cooldownsRef.get actorKey
   if let some prev := prev? then
     if !cooldownElapsed prev.last_placed_ms now cooldownMs then
       DbM.abort (.cooldown (cooldownRemainingMs prev.last_placed_ms now cooldownMs))
-  let offset := localOffsetOf x y
-  let curBytes := (curChunk?.map (·.pixels)).getD emptyChunkBytes
-  let nextBytes := setChunkPixel curBytes offset color
   let eventId ← DbM.freshId
   let ev : PixelEvent :=
     { id := eventId, x := x.val, y := y.val, color := color.val, placed_at_ms := now }
   let _ ← DbM.both3
-    (PixelPageDb.chunksRef.upsert_ { chunk_id := cid, pixels := nextBytes, updated_at_ms := now })
+    (PixelPageDb.pixelsRef.upsert_ { id := pixelId x y, color := color.val })
     (PixelPageDb.cooldownsRef.upsert_ { actor_key := actorKey, last_placed_ms := now })
     (PixelPageDb.pixel_eventsRef.upsert_ ev)
   return { event := ev, next_allowed_ms := now + cooldownMs.val }
 
-/-- Prune `pixel_events` older than `cutoffMs`. Keeps `chunks` untouched so durable canvas state
+/-- Prune `pixel_events` older than `cutoffMs`. Keeps `pixels` untouched so durable canvas state
 is never lost. -/
 def pruneEventsBefore (cutoffMs : Int64) : TxnM PixelPageDb PixelError Nat :=
   PixelPageDb.pixel_eventsRef.deleteWhereCount (pixel_events.col.placed_at_ms.lt cutoffMs)
@@ -149,49 +148,28 @@ def writes (config : Config) : App.Writes PixelPageDb PixelError Cmd where
   commands := cmdHandler config
   prunes := pruneTasks
 
-/-- **Board invariant**: every stored chunk has a valid chunk id (`0..1023`), exact length 256,
-and every pixel byte `< 32`; and every stored pixel event has valid coordinates (`0..511`) and
-valid palette color (`0..31`). -/
+/-- Every stored pixel and event addresses the board and has a palette color. -/
 def ValidBoard (db : PixelPageDb) : Prop :=
-  (db.chunks.Every fun (c : ChunkRow) =>
-    0 ≤ c.chunk_id ∧ c.chunk_id < 1024 ∧ ValidChunkBytes c.pixels) ∧
+  (db.pixels.Every fun (p : PixelRow) =>
+    0 ≤ p.id ∧ p.id < 262144 ∧ 0 ≤ p.color ∧ p.color < 32) ∧
   (db.pixel_events.Every fun (e : PixelEvent) =>
     0 ≤ e.x ∧ e.x < 512 ∧ 0 ≤ e.y ∧ e.y < 512 ∧ 0 ≤ e.color ∧ e.color < 32)
   deriving Decidable
 
 /-- `ValidBoard` packaged for `Find.Db` and `Check.Service`. -/
 def validBoard : Invariant PixelPageDb :=
-  { name := "every stored chunk and pixel event has valid coordinates, length, and palette color"
+  { name := "every stored pixel and event have valid coordinates and palette color"
     holds := ValidBoard }
 
 /-- Blank 512×512 canvas (`262,144` zero bytes). -/
 def emptyBoardBytes : ByteArray :=
   ⟨Array.replicate (boardWidth * boardHeight) 0⟩
 
-/-- Blit `rows` 16-byte rows of a 256-byte chunk `pixels` at chunk coordinates `(cx, cy)` into
-`buf` using native `ByteArray.copySlice` (`memcpy`). -/
-def blitChunkRows (pixels : ByteArray) (cx cy : Nat) : Nat → ByteArray → ByteArray
-  | 0, acc => acc
-  | r + 1, acc =>
-    let srcOff := r * chunkSize
-    let dstOff := (cy * chunkSize + r) * boardWidth + cx * chunkSize
-    blitChunkRows pixels cx cy r (ByteArray.copySlice pixels srcOff acc dstOff chunkSize false)
+def paint (buf : ByteArray) (p : PixelRow) : ByteArray :=
+  let i := p.id.toInt.toNat
+  if h : i < buf.size then buf.set i (UInt8.ofNat p.color.toInt.toNat) h else buf
 
-/-- Blit a single `ChunkRow` into `buf` if its `chunk_id` is in `0..1023` and `pixels.size = 256`. -/
-def blitChunk (buf : ByteArray) (ch : ChunkRow) : ByteArray :=
-  let cid := ch.chunk_id.toInt
-  if 0 ≤ cid ∧ cid < chunkCount ∧ ch.pixels.size = chunkBytes then
-    let idx := cid.toNat
-    let cx := idx % chunksPerSide
-    let cy := idx / chunksPerSide
-    blitChunkRows ch.pixels cx cy chunkSize buf
-  else
-    buf
-
-/-- Flatten a `CanvasSnapshot`'s non-empty chunks into a 262,144-byte (`512×512`) raw canvas
-buffer (row-major, 1 byte per pixel, palette index `0..31`) via native `ByteArray.copySlice`
-row blits (skipping blank chunks entirely). -/
 def materializeCanvas (snap : CanvasSnapshot) : ByteArray :=
-  snap.chunks.foldl blitChunk emptyBoardBytes
+  snap.pixels.foldl paint emptyBoardBytes
 
 end PixelPage

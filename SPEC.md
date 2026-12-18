@@ -19,7 +19,7 @@ Commands (the top-level write transactions):
 - `PixelPage.pruneEventsBefore`: commits by `PixelPage.pruneEventsBefore_commits`
 
 ## 2. Migrations that change rows (run at start, outside `App.Writes`)
-- No reached definition changes or drops rows in a migration.
+- `PixelPage.migration0002`: `Lanes.Db.MigrationOp.dropTable`, `Lanes.Db.MigrationOp.rawSql`; kept by `PixelPage.migration0002_keeps` (**raw SQL**: its text is compared with its Lean function by tests only)
 
 ## 3. Routes
 - `PixelPage.Web.router` (`PixelPage/Web.lean`)
@@ -27,6 +27,7 @@ Commands (the top-level write transactions):
   - GET `/favicon.ico` (`favicon`): anonymous
   - GET `/api/canvas` (`canvas`): anonymous
   - GET `/api/cooldown` (`cooldown`): anonymous
+  - GET `/api/stats` (`stats`): anonymous
   - GET `/ws/pixels` (`ws-pixels`): anonymous
   - GET `/style.css`, `/app.js` (`assets`): anonymous
   - POST `/api/pixels` (`place-pixel`): anonymous, CSRF checked
@@ -54,7 +55,7 @@ Commands (the top-level write transactions):
   ∀ (config : PixelPage.Config),
     Lanes.Db.DbM.CmdPreserves (fun {R} ↦ (PixelPage.cmdHandler config).run) PixelPage.ValidBoard
   ```
-- `PixelPage.prunes_preserve`: Every retention prune task preserves `ValidBoard` (deleting rows from `pixel_events` or `cooldowns` never introduces invalid chunks or events).
+- `PixelPage.prunes_preserve`: Every retention prune task preserves `ValidBoard` (deleting rows from `pixel_events` or `cooldowns` never introduces invalid pixels or events).
   ```lean
   ∀ (t : Lanes.Db.PruneTask PixelPage.PixelPageDb PixelPage.PixelError),
     t ∈ PixelPage.pruneTasks → t.Preserves PixelPage.ValidBoard
@@ -63,48 +64,54 @@ Commands (the top-level write transactions):
   ```lean
   PixelPage.ValidBoard PixelPage.PixelPageDb.empty
   ```
-- `PixelPage.placePixel_commits`: **Commit witness for `placePixel`**: when `actorKey` is not on cooldown and `ValidBoard db` holds, `placePixel` commits, sets the target pixel in its 16×16 chunk, leaves every other chunk untouched, updates `actorKey`'s cooldown to `Int64.ofNat m.now_ms`, and leaves every other actor's cooldown untouched.
+- `PixelPage.migration0002_keeps`: For arbitrary rows in the original schema, the migration produces exactly the expanded pixels, retains all events and cooldowns, and removes the old chunks.
   ```lean
-  ∀ (cooldownMs : PixelPage.CooldownMs) (actorKey : String) (x y : PixelPage.Coord)
-    (color : PixelPage.ColorIdx) {m : Lanes.Moment} {db : PixelPage.PixelPageDb},
-    PixelPage.ValidBoard db →
-      (∀ (prev : PixelPage.PixelPageDb.cooldownsCodec.RowType),
-          db.cooldowns.get actorKey = some prev →
-            PixelPage.cooldownElapsed prev.last_placed_ms (Int64.ofNat m.now_ms) cooldownMs = true) →
-        Lanes.Db.DbM.wpTotal (PixelPage.placePixel cooldownMs actorKey x y color)
-          (fun r db' ↦
-            r.event.x = x.val ∧
-              r.event.y = y.val ∧
-                r.event.color = color.val ∧
-                  r.event.placed_at_ms = Int64.ofNat m.now_ms ∧
-                    (∃ ch,
-                        db'.chunks.get (PixelPage.chunkIdOf x y) = some ch ∧
-                          ch.pixels.data[PixelPage.localOffsetOf x y]? = some color.toByte) ∧
-                      (∀ (k : Int64),
-                          k ≠ PixelPage.chunkIdOf x y → db'.chunks.get k = db.chunks.get k) ∧
-                        db'.cooldowns.get actorKey =
-                            some { actor_key := actorKey, last_placed_ms := Int64.ofNat m.now_ms } ∧
-                          (∀ (k : String), k ≠ actorKey → db'.cooldowns.get k = db.cooldowns.get k) ∧
-                            db'.pixel_events.get r.event.id = some r.event)
-          m db
+  ∀ (chunks events actors : List Lanes.Db.Sql.Row),
+    PixelPage.migration0002.Keeps
+      (fun db ↦
+        db = { tables := [("chunks", chunks), ("pixel_events", events), ("cooldowns", actors)] })
+      fun db ↦
+      db =
+        {
+          tables :=
+            [("pixel_events", events), ("cooldowns", actors),
+              ("pixels", List.flatMap PixelPage.expandChunk chunks)] }
   ```
-- `PixelPage.placePixel_preserves_other_pixels`: **Intra-chunk & cross-chunk neighbor preservation**: placing a pixel at `(x, y)` leaves every other pixel `(x', y') ≠ (x, y)` — including all 255 neighbors inside the same 16×16 chunk — completely unchanged.
+- `PixelPage.placePixel_commits`: A successful placement sets exactly one color, updates exactly one actor and records the event.
   ```lean
   ∀ (cooldownMs : PixelPage.CooldownMs) (actorKey : String) (x y : PixelPage.Coord)
     (color : PixelPage.ColorIdx) {m : Lanes.Moment} {db : PixelPage.PixelPageDb},
-    PixelPage.ValidBoard db →
-      (∀ (prev : PixelPage.PixelPageDb.cooldownsCodec.RowType),
-          db.cooldowns.get actorKey = some prev →
-            PixelPage.cooldownElapsed prev.last_placed_ms (Int64.ofNat m.now_ms) cooldownMs = true) →
-        Lanes.Db.DbM.wpTotal (PixelPage.placePixel cooldownMs actorKey x y color)
-          (fun x_1 db' ↦
-            ∀ (x' y' : PixelPage.Coord),
-              x' ≠ x ∨ y' ≠ y →
-                ((Option.map (fun x ↦ x.pixels) (db'.chunks.get (PixelPage.chunkIdOf x' y'))).getD
-                        PixelPage.emptyChunkBytes).data[PixelPage.localOffsetOf x' y']? =
-                  ((Option.map (fun x ↦ x.pixels) (db.chunks.get (PixelPage.chunkIdOf x' y'))).getD
-                        PixelPage.emptyChunkBytes).data[PixelPage.localOffsetOf x' y']?)
-          m db
+    (∀ (prev : PixelPage.PixelPageDb.cooldownsCodec.RowType),
+        db.cooldowns.get actorKey = some prev →
+          PixelPage.cooldownElapsed prev.last_placed_ms (Int64.ofNat m.now_ms) cooldownMs = true) →
+      Lanes.Db.DbM.wpTotal (PixelPage.placePixel cooldownMs actorKey x y color)
+        (fun r db' ↦
+          r.event.x = x.val ∧
+            r.event.y = y.val ∧
+              r.event.color = color.val ∧
+                r.event.placed_at_ms = Int64.ofNat m.now_ms ∧
+                  db'.pixels.get (PixelPage.pixelId x y) =
+                      some { id := PixelPage.pixelId x y, color := color.val } ∧
+                    (∀ (k : Int64), k ≠ PixelPage.pixelId x y → db'.pixels.get k = db.pixels.get k) ∧
+                      db'.cooldowns.get actorKey =
+                          some { actor_key := actorKey, last_placed_ms := Int64.ofNat m.now_ms } ∧
+                        (∀ (k : String), k ≠ actorKey → db'.cooldowns.get k = db.cooldowns.get k) ∧
+                          db'.pixel_events.get r.event.id = some r.event)
+        m db
+  ```
+- `PixelPage.placePixel_preserves_other_pixels`: An allowed placement preserves the value at every other pixel key.
+  ```lean
+  ∀ (cooldownMs : PixelPage.CooldownMs) (actorKey : String) (x y : PixelPage.Coord)
+    (color : PixelPage.ColorIdx) {m : Lanes.Moment} {db : PixelPage.PixelPageDb},
+    (∀ (prev : PixelPage.PixelPageDb.cooldownsCodec.RowType),
+        db.cooldowns.get actorKey = some prev →
+          PixelPage.cooldownElapsed prev.last_placed_ms (Int64.ofNat m.now_ms) cooldownMs = true) →
+      Lanes.Db.DbM.wpTotal (PixelPage.placePixel cooldownMs actorKey x y color)
+        (fun x_1 db' ↦
+          ∀ (x' y' : PixelPage.Coord),
+            x' ≠ x ∨ y' ≠ y →
+              db'.pixels.get (PixelPage.pixelId x' y') = db.pixels.get (PixelPage.pixelId x' y'))
+        m db
   ```
 - `PixelPage.placePixel_refused_during_cooldown`: **Strict cooldown enforcement**: if `actorKey` placed a pixel too recently (within `cooldownMs`), `placePixel` aborts with `.cooldown` and commits nothing.
   ```lean
@@ -120,49 +127,42 @@ Commands (the top-level write transactions):
                 (PixelPage.cooldownRemainingMs prev.last_placed_ms (Int64.ofNat m.now_ms) cooldownMs))
           m db
   ```
-- `PixelPage.pruneEventsBefore_commits`: **Commit witness for `pruneEventsBefore`**: pruning old `pixel_events` always commits and leaves `chunks` and `cooldowns` untouched.
+- `PixelPage.pruneEventsBefore_commits`: **Commit witness for `pruneEventsBefore`**: pruning old `pixel_events` always commits and leaves `pixels` and `cooldowns` untouched.
   ```lean
   ∀ (cutoffMs : Int64) (m : Lanes.Moment) (db : PixelPage.PixelPageDb),
     Lanes.Db.DbM.wpTotal (PixelPage.pruneEventsBefore cutoffMs)
-      (fun x db' ↦ db'.chunks = db.chunks ∧ db'.cooldowns = db.cooldowns) m db
+      (fun x db' ↦ db'.pixels = db.pixels ∧ db'.cooldowns = db.cooldowns) m db
   ```
-- `PixelPage.pruneCooldownsBefore_commits`: **Commit witness for `pruneCooldownsBefore`**: pruning expired `cooldowns` always commits and leaves `chunks` and `pixel_events` untouched.
+- `PixelPage.pruneCooldownsBefore_commits`: **Commit witness for `pruneCooldownsBefore`**: pruning expired `cooldowns` always commits and leaves `pixels` and `pixel_events` untouched.
   ```lean
   ∀ (cutoffMs : Int64) (m : Lanes.Moment) (db : PixelPage.PixelPageDb),
     Lanes.Db.DbM.wpTotal (PixelPage.pruneCooldownsBefore cutoffMs)
-      (fun x db' ↦ db'.chunks = db.chunks ∧ db'.pixel_events = db.pixel_events) m db
+      (fun x db' ↦ db'.pixels = db.pixels ∧ db'.pixel_events = db.pixel_events) m db
   ```
-- `PixelPage.chunkCoord_injective`: **Chunk coordinate injectivity**: no two distinct pixels `(x₁, y₁) ≠ (x₂, y₂)` can ever map to the same `(chunkIdOf, localOffsetOf)` slot.
+- `PixelPage.pixelId_injective`: Two coordinates with the same pixel key must agree on both axes.
   ```lean
   ∀ {x₁ y₁ x₂ y₂ : PixelPage.Coord},
-    PixelPage.chunkIdOf x₁ y₁ = PixelPage.chunkIdOf x₂ y₂ →
-      PixelPage.localOffsetOf x₁ y₁ = PixelPage.localOffsetOf x₂ y₂ → x₁ = x₂ ∧ y₁ = y₂
+    PixelPage.pixelId x₁ y₁ = PixelPage.pixelId x₂ y₂ → x₁ = x₂ ∧ y₁ = y₂
   ```
-- `PixelPage.materializeCanvas_size`: **`materializeCanvas` always produces an exact 262,144-byte (`512×512`) buffer.**
+- `PixelPage.materializeCanvas_size`: Rendering any snapshot produces exactly one byte per board coordinate.
   ```lean
   ∀ (snap : PixelPage.CanvasSnapshot),
     (PixelPage.materializeCanvas snap).size = PixelPage.boardWidth * PixelPage.boardHeight
   ```
-- `PixelPage.materializeCanvas_at`: **`blitChunk` writes pixel `(x, y)` of chunk `ch` to `y * 512 + x` from `localOffsetOf x y`.**
+- `PixelPage.materializeCanvas_at`: Painting an in-bounds pixel writes its color at the corresponding byte offset.
   ```lean
-  ∀ (buf : ByteArray) (ch : PixelPage.ChunkRow) (x y : PixelPage.Coord),
-    buf.size = PixelPage.boardWidth * PixelPage.boardHeight →
-      ch.chunk_id = PixelPage.chunkIdOf x y →
-        ch.pixels.size = PixelPage.chunkBytes →
-          (PixelPage.blitChunk buf
-                  ch).data[y.val.toInt.toNat * PixelPage.boardWidth + x.val.toInt.toNat]? =
-            ch.pixels.data[PixelPage.localOffsetOf x y]?
+  ∀ (buf : ByteArray) (p : PixelPage.PixelRow),
+    p.id.toInt.toNat < buf.size →
+      (PixelPage.paint buf p).data[p.id.toInt.toNat]? = some (UInt8.ofNat p.color.toInt.toNat)
   ```
-- `PixelPage.materializeCanvas_of_unique_chunk`: **End-to-end canvas snapshot faithfulness**: for any `CanvasSnapshot` with unique `chunk_id`s containing `ch` for `(x, y)` (such as `loadCanvas` after `placePixel`), `materializeCanvas snap` returns `ch.pixels.data[localOffsetOf x y]?` at row-major index `y * 512 + x`.
+- `PixelPage.materializeCanvas_of_unique_pixel`: A uniquely addressed pixel in the snapshot has its specified color in the rendered board.
   ```lean
-  ∀ (snap : PixelPage.CanvasSnapshot) (ch : PixelPage.ChunkRow) (x y : PixelPage.Coord),
-    ch ∈ snap.chunks →
-      (∀ (c : PixelPage.ChunkRow), c ∈ snap.chunks → c.chunk_id = ch.chunk_id → c = ch) →
-        ch.chunk_id = PixelPage.chunkIdOf x y →
-          ch.pixels.size = PixelPage.chunkBytes →
-            (PixelPage.materializeCanvas
-                    snap).data[y.val.toInt.toNat * PixelPage.boardWidth + x.val.toInt.toNat]? =
-              ch.pixels.data[PixelPage.localOffsetOf x y]?
+  ∀ (snap : PixelPage.CanvasSnapshot) (p : PixelPage.PixelRow),
+    p ∈ snap.pixels →
+      p.id.toInt.toNat < PixelPage.boardWidth * PixelPage.boardHeight →
+        (∀ (q : PixelPage.PixelRow), q ∈ snap.pixels → q.id.toInt.toNat = p.id.toInt.toNat → q = p) →
+          (PixelPage.materializeCanvas snap).data[p.id.toInt.toNat]? =
+            some (UInt8.ofNat p.color.toInt.toNat)
   ```
 - `PixelPage.cooldownElapsed_clock_skew`: **Clock-skew safety**: if the wall clock steps backwards (`nowMs < lastMs`) while `cooldownMs > 0`, `cooldownElapsed` always returns `false` (never bypasses cooldown).
   ```lean
@@ -224,20 +224,14 @@ Commands (the top-level write transactions):
           (Lanes.Db.Sql.State.empty (Lanes.Db.DbState.schema S))).Invariant
       fun w ↦ ∃ s, Lanes.Db.DbState.Stores w.db s ∧ I s
   ```
-- `PixelPage.ValidBoard`: **Board invariant**: every stored chunk has a valid chunk id (`0..1023`), exact length 256, and every pixel byte `< 32`; and every stored pixel event has valid coordinates (`0..511`) and valid palette color (`0..31`).
+- `PixelPage.ValidBoard`: Every stored pixel and event addresses the board and has a palette color.
   ```lean
   fun db ↦
-    Lanes.Db.TableMap.Every
-        (fun c ↦ 0 ≤ c.chunk_id ∧ c.chunk_id < 1024 ∧ PixelPage.ValidChunkBytes c.pixels) db.chunks ∧
+    Lanes.Db.TableMap.Every (fun p ↦ 0 ≤ p.id ∧ p.id < 262144 ∧ 0 ≤ p.color ∧ p.color < 32)
+        db.pixels ∧
       Lanes.Db.TableMap.Every
         (fun e ↦ 0 ≤ e.x ∧ e.x < 512 ∧ 0 ≤ e.y ∧ e.y < 512 ∧ 0 ≤ e.color ∧ e.color < 32)
         db.pixel_events
-  ```
-- `PixelPage.ValidChunkBytes`: Every byte in `bs` is a valid palette index (`< 32`) and `bs.size = 256`.
-  ```lean
-  fun bs ↦
-    bs.size = PixelPage.chunkBytes ∧
-      (bs.data.all fun b ↦ decide (b.toNat < PixelPage.paletteSize)) = true
   ```
 
 Sections 4 and 5 print with the notation of Lean and Lanes only.
